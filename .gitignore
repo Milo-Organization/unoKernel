@@ -1,0 +1,36 @@
+# Build directories
+/build/
+/out/
+/target/
+
+# Compiler and linker output
+*.o
+*.obj
+*.a
+*.lib
+*.d
+*.elf
+*.bin
+*.efi
+*.map
+*.sym
+
+# Bootable and disk images
+*.iso
+*.img
+*.qcow2
+
+# Emulator and debugger files
+*.log
+.gdb_history
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
