@@ -2,9 +2,12 @@
 
 mod exceptions;
 mod image;
+pub mod interrupts;
 pub mod paging;
 pub mod port;
+mod registers;
 mod segments;
+pub mod timer;
 
 use crate::frames::FRAME_SIZE;
 use crate::sync::BootCell;

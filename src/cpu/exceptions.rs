@@ -1,5 +1,7 @@
 //! CPU exceptions: what the processor raises when code does something wrong.
+//! Hardware interrupts come in the same way, and are passed on from here.
 
+use super::interrupts;
 use super::segments::{CRITICAL_STACK, KERNEL_CODE, TablePointer};
 use crate::frames::FRAME_SIZE;
 use crate::sync::BootCell;
@@ -241,6 +243,10 @@ fn describe_page_fault(frame: &Frame, address: u64) {
 
 extern "sysv64" fn handle(frame: &mut Frame) {
     let vector = frame.vector as usize;
+    if vector >= ENTRIES.len() {
+        interrupts::handle(vector);
+        return;
+    }
     if vector == BREAKPOINT {
         BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         return;
@@ -307,10 +313,17 @@ extern "sysv64" fn handle(frame: &mut Frame) {
 pub unsafe fn prepare() {
     // SAFETY: the caller promises nothing else is using the table.
     let table = unsafe { TABLE.get_mut() };
-    for (vector, entry) in ENTRIES.iter().enumerate() {
-        let address = *entry as usize as u64;
+    let entries = |vector| match vector {
+        0..32 => ENTRIES[vector],
+        interrupts::TIMER => entry::<{ interrupts::TIMER }>,
+        interrupts::KEYBOARD => entry::<{ interrupts::KEYBOARD }>,
+        interrupts::SPURIOUS => entry::<{ interrupts::SPURIOUS }>,
+        _ => entry::<{ interrupts::UNEXPECTED }>,
+    };
+    for (vector, gate) in table.iter_mut().enumerate() {
+        let address = entries(vector) as usize as u64;
         let critical = matches!(vector, NON_MASKABLE | DOUBLE_FAULT | MACHINE_CHECK);
-        table[vector] = Gate {
+        *gate = Gate {
             offset_low: address as u16,
             segment: KERNEL_CODE,
             stack: if critical { CRITICAL_STACK } else { 0 },

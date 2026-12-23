@@ -119,6 +119,14 @@ impl Canvas {
         }
     }
 
+    /// Draws a line below a character, in the gap between the rows of text.
+    fn underline(&self, column: usize, row: usize, color: u32) {
+        let scale = self.scale;
+        let left = (MARGIN + column * font::SIZE) * scale;
+        let top = (MARGIN + row * LINE_HEIGHT + font::SIZE) * scale;
+        self.fill(left, top, font::SIZE * scale, scale, color);
+    }
+
     /// Turns one character into another, painting only the pixels that differ.
     fn replace(&self, column: usize, row: usize, old: u8, new: u8) {
         let scale = self.scale;
@@ -148,6 +156,8 @@ pub struct Console {
     /// wasted on an empty one.
     column: usize,
     row: usize,
+    /// Where the cursor is drawn, if it is.
+    cursor: Option<(usize, usize)>,
     /// What is on the screen. Reading screen memory back is very slow, so
     /// scrolling works from this copy.
     cells: [[u8; MAX_COLUMNS]; MAX_ROWS],
@@ -167,6 +177,7 @@ impl Console {
             canvas,
             column: 0,
             row: 0,
+            cursor: None,
             cells: [[b' '; MAX_COLUMNS]; MAX_ROWS],
         }
     }
@@ -176,6 +187,40 @@ impl Console {
         if old != character {
             self.canvas.replace(column, row, old, character);
         }
+    }
+
+    /// Shows or hides a line below the place of the next character.
+    pub fn show_cursor(&mut self, visible: bool) {
+        if visible == self.cursor.is_some() || self.canvas.columns == 0 || self.canvas.rows == 0 {
+            return;
+        }
+        if visible {
+            // The cursor cannot wait for the next character like the text does.
+            if self.row == self.canvas.rows {
+                self.scroll();
+                self.row -= 1;
+            }
+            let column = self.column.min(self.canvas.columns - 1);
+            self.canvas
+                .underline(column, self.row, self.canvas.foreground);
+            self.cursor = Some((column, self.row));
+        } else if let Some((column, row)) = self.cursor.take() {
+            self.canvas.underline(column, row, self.canvas.background);
+        }
+        crate::cpu::flush_writes();
+    }
+
+    /// Goes back one character and removes it.
+    fn erase(&mut self) {
+        if self.column > 0 {
+            self.column -= 1;
+        } else if self.row > 0 {
+            self.row -= 1;
+            self.column = self.canvas.columns - 1;
+        } else {
+            return;
+        }
+        self.set_cell(self.column, self.row, b' ');
     }
 
     fn put(&mut self, character: u8) {
@@ -224,9 +269,11 @@ impl fmt::Write for Console {
         if self.canvas.columns == 0 || self.canvas.rows == 0 {
             return Ok(());
         }
+        self.show_cursor(false);
         for character in text.chars() {
             match character {
                 '\n' => self.new_line(),
+                '\u{8}' => self.erase(),
                 '\r' => self.column = 0,
                 '\t' => {
                     self.put(b' ');
@@ -348,6 +395,15 @@ pub fn self_test(memory: &mut [u32; 1024]) {
             // Wraps after "abc" and scrolls twice.
             let _ = fmt::Write::write_str(&mut Console::new(framebuffer), "abcd\nAI\n\u{e9}g");
             check([b"AI ", b"\xe9g "]);
+            // Erases into the line before, and leaves no trace of the cursor.
+            let mut console = Console::new(framebuffer);
+            let _ = fmt::Write::write_str(&mut console, "abcde\u{8}\u{8}\u{8}");
+            check([b"ab ", b"   "]);
+            console.show_cursor(true);
+            let cursor = base.add((MARGIN + font::SIZE) * stride + MARGIN + 2 * font::SIZE);
+            assert_eq!(cursor.read_volatile(), foreground, "{format:?} cursor");
+            let _ = fmt::Write::write_str(&mut console, "x");
+            check([b"abx", b"   "]);
             let _ = fmt::Write::write_str(&mut PanicScreen::new(framebuffer), "R2D2\nlost");
             check([b"R2D", b"2  "]);
         }

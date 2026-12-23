@@ -50,6 +50,15 @@ pub fn write(args: fmt::Arguments) {
     }
 }
 
+/// Shows or hides a mark where the next character goes.
+pub fn show_cursor(visible: bool) {
+    if let Some(mut screen) = SCREEN.try_lock()
+        && let Some(console) = screen.as_mut()
+    {
+        console.show_cursor(visible);
+    }
+}
+
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => { $crate::log::write(format_args!($($arg)*)) };

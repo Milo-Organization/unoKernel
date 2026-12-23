@@ -36,6 +36,15 @@ pub struct SystemTable {
     console_error: *mut c_void,
     runtime_services: *mut c_void,
     boot_services: *const BootServices,
+    table_count: usize,
+    tables: *const ConfigurationTable,
+}
+
+/// Points to information in some other standard's format.
+#[repr(C)]
+struct ConfigurationTable {
+    kind: Guid,
+    address: u64,
 }
 
 type GetMemoryMap = unsafe extern "efiapi" fn(
@@ -77,6 +86,8 @@ struct BootServices {
 
 const _: () = {
     assert!(offset_of!(SystemTable, boot_services) == 96);
+    assert!(offset_of!(SystemTable, tables) == 112);
+    assert!(size_of::<ConfigurationTable>() == 24);
     assert!(offset_of!(BootServices, get_memory_map) == 56);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
     assert!(offset_of!(BootServices, exit_boot_services) == 232);
@@ -84,6 +95,7 @@ const _: () = {
 };
 
 #[repr(C)]
+#[derive(PartialEq, Eq)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
 const GRAPHICS_OUTPUT: Guid = Guid(
@@ -91,6 +103,13 @@ const GRAPHICS_OUTPUT: Guid = Guid(
     0x23dc,
     0x4a38,
     [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+);
+
+const ACPI: Guid = Guid(
+    0x8868_e871,
+    0xe4f1,
+    0x11d3,
+    [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
 );
 
 /// Marks the devices the firmware shows its own text on.
@@ -202,6 +221,8 @@ impl MemoryMap {
 pub struct BootInfo {
     pub framebuffer: Option<Framebuffer>,
     pub memory_map: &'static MemoryMap,
+    /// Address of the ACPI root pointer.
+    pub acpi: Option<u64>,
 }
 
 static MEMORY_MAP: crate::sync::BootCell<MemoryMap> = crate::sync::BootCell::new(MemoryMap {
@@ -230,6 +251,8 @@ pub unsafe fn take_over(image: Handle, table: *const SystemTable) -> Result<Boot
         // but only until we stop using the firmware, and we draw nothing before.
         unsafe { crate::log::prepare_panic_screen(framebuffer) };
     }
+    // SAFETY: `table` is not null, since it led to the boot services.
+    let acpi = unsafe { find_acpi(&*table) };
     // SAFETY: this is the only reference, since `take_over` runs once.
     let map = unsafe { MEMORY_MAP.get_mut() };
 
@@ -268,6 +291,7 @@ pub unsafe fn take_over(image: Handle, table: *const SystemTable) -> Result<Boot
             return Ok(BootInfo {
                 framebuffer,
                 memory_map: map,
+                acpi,
             });
         }
     }
@@ -275,6 +299,21 @@ pub unsafe fn take_over(image: Handle, table: *const SystemTable) -> Result<Boot
     // to it is not an option.
     crate::cpu::disable_interrupts();
     panic!("the firmware refused to shut down: status {status:#x}");
+}
+
+/// # Safety
+/// `table` must be the firmware's live system table.
+unsafe fn find_acpi(table: &SystemTable) -> Option<u64> {
+    if table.tables.is_null() {
+        return None;
+    }
+    // SAFETY: the firmware says how many there are.
+    let tables = unsafe { core::slice::from_raw_parts(table.tables, table.table_count) };
+    tables
+        .iter()
+        .find(|table| table.kind == ACPI)
+        .map(|table| table.address)
+        .filter(|&address| address != 0)
 }
 
 /// Looks for a screen we can draw on. There can be several graphics outputs, and

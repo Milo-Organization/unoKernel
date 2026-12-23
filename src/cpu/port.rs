@@ -19,3 +19,13 @@ pub unsafe fn read_u8(port: u16) -> u8 {
     };
     value
 }
+
+/// # Safety
+/// Reading some ports changes the state of the hardware.
+pub unsafe fn read_u32(port: u16) -> u32 {
+    let value;
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags))
+    };
+    value
+}

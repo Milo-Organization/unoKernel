@@ -7,8 +7,10 @@
 #![no_std]
 #![no_main]
 
+mod acpi;
 mod cpu;
 mod frames;
+mod keyboard;
 mod log;
 mod screen;
 mod serial;
@@ -56,6 +58,13 @@ extern "sysv64" fn kernel_main() -> ! {
         None => println!("screen: none, using serial only"),
     }
 
+    let hardware = info
+        .acpi
+        .ok_or("the firmware has no ACPI tables")
+        // SAFETY: the firmware gave us the address. Its page tables, which map
+        // all of its memory, are still in use.
+        .and_then(|root| unsafe { acpi::read_hardware(root) });
+
     let (free, total) = {
         let mut frames = FRAMES.lock();
         let regions = info.memory_map.regions();
@@ -75,15 +84,72 @@ extern "sysv64" fn kernel_main() -> ! {
         total * frames::FRAME_SIZE as usize / (1024 * 1024),
     );
 
-    if cfg!(feature = "self-test") {
-        self_test(info);
+    // SAFETY: runs once, with interrupts off and our own page tables in use.
+    match hardware.and_then(|hardware| unsafe { start_devices(&hardware) }.map(|()| hardware)) {
+        Ok(hardware) => {
+            if cfg!(feature = "self-test") {
+                self_test(info, &hardware);
+            }
+            println!("ready");
+            echo_keys()
+        }
+        Err(problem) => panic!("cannot use interrupts: {problem}"),
     }
-
-    println!("ready");
-    cpu::halt()
 }
 
-fn self_test(info: &uefi::BootInfo) -> ! {
+/// Turns on interrupts, the timer and the keyboard. The kernel can go on without
+/// the last two.
+///
+/// # Safety
+/// Must be called once, with interrupts off, after the page tables are set up.
+unsafe fn start_devices(hardware: &acpi::Hardware) -> Result<(), &'static str> {
+    use cpu::{interrupts, timer};
+    // SAFETY: the caller's promise covers all of these, and they run in order.
+    unsafe {
+        interrupts::init(hardware, &mut FRAMES.lock())?;
+        match timer::init(hardware.pm_timer) {
+            Ok(()) => println!("timer: {} ticks per second", timer::TICKS_PER_SECOND),
+            Err(problem) => println!("timer: none, {problem}"),
+        }
+        let keyboard = interrupts::connect(hardware, hardware.keyboard, interrupts::KEYBOARD)
+            .and_then(|()| keyboard::init());
+        match keyboard {
+            Ok(()) => println!("keyboard: ready"),
+            Err(problem) => println!("keyboard: none, {problem}"),
+        }
+        interrupts::enable();
+    }
+    Ok(())
+}
+
+/// Shows what is typed, until there is something better to do with it.
+fn echo_keys() -> ! {
+    // How much of the current line can be erased.
+    let mut typed = 0;
+    loop {
+        while let Some(key) = keyboard::next_key() {
+            match key {
+                keyboard::Key::Character(character) => {
+                    print!("{character}");
+                    typed += 1;
+                }
+                keyboard::Key::Enter => {
+                    println!();
+                    typed = 0;
+                }
+                keyboard::Key::Backspace if typed > 0 => {
+                    print!("\u{8}");
+                    typed -= 1;
+                }
+                keyboard::Key::Backspace => {}
+            }
+        }
+        log::show_cursor(cpu::timer::milliseconds() % 1000 < 500);
+        cpu::interrupts::sleep_unless(keyboard::has_input);
+    }
+}
+
+fn self_test(info: &uefi::BootInfo, hardware: &acpi::Hardware) -> ! {
     cpu::self_test();
     println!("test: exceptions ok");
     frames::self_test(&mut FRAMES.lock());
@@ -95,6 +161,11 @@ fn self_test(info: &uefi::BootInfo) -> ! {
     screen::self_test(unsafe { &mut *(frame.address() as *mut [u32; 1024]) });
     FRAMES.lock().free(frame);
     println!("test: screen ok");
+    cpu::timer::self_test(hardware.pm_timer);
+    println!("test: timer ok");
+    keyboard::self_test();
+    println!("test: keyboard ok");
+    assert_eq!(cpu::interrupts::unexpected_seen(), 0);
     if cfg!(feature = "fault-test") {
         println!("test: causing a fault on purpose");
         cpu::cause_fault();
@@ -109,6 +180,7 @@ fn self_test(info: &uefi::BootInfo) -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    cpu::disable_interrupts();
     log::start_panic();
     println!("\nKERNEL PANIC: {info}");
     if cfg!(feature = "self-test") {

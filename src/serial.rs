@@ -60,8 +60,11 @@ impl fmt::Write for Serial {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         if PRESENT.load(Ordering::Relaxed) {
             for byte in text.bytes() {
-                if byte == b'\n' {
-                    send(b'\r');
+                match byte {
+                    b'\n' => send(b'\r'),
+                    // Going back does not erase anything by itself.
+                    0x08 => [0x08, b' '].into_iter().for_each(send),
+                    _ => {}
                 }
                 send(byte);
             }

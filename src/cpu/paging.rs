@@ -4,6 +4,7 @@
 //! memory that exists is mapped, code cannot be changed, and nothing but code
 //! can be executed.
 
+use super::registers;
 use crate::frames::{FRAME_SIZE, FrameAllocator};
 use crate::sync::SpinLock;
 use crate::uefi::{BootInfo, MemoryKind};
@@ -19,6 +20,8 @@ const HALF: u64 = 1 << 47;
 // Bits of a page table entry.
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+/// Both bits together turn caching off.
+const UNCACHED: u64 = 1 << 3 | 1 << 4;
 const LARGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
@@ -40,6 +43,8 @@ pub enum Caching {
     /// Collects writes and sends them in bursts. Made for screen memory, where
     /// it is many times faster than not caching.
     WriteCombining,
+    /// Every access goes straight to the device.
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +260,9 @@ impl AddressSpace {
                 (false, true) => Access::Execute,
                 (false, false) => Access::ReadOnly,
             },
-            caching: if value & combine != 0 {
+            caching: if value & UNCACHED == UNCACHED {
+                Caching::Off
+            } else if value & combine != 0 {
                 Caching::WriteCombining
             } else {
                 Caching::Normal
@@ -273,6 +280,7 @@ fn flags(access: Access, caching: Caching, combine: u64) -> u64 {
     let caching = match caching {
         Caching::Normal => 0,
         Caching::WriteCombining => combine,
+        Caching::Off => UNCACHED,
     };
     PRESENT | access | caching
 }
@@ -377,7 +385,9 @@ pub unsafe fn init(info: &BootInfo, frames: &mut FrameAllocator) -> Result<(), M
 const EXTENDED_FEATURES: u32 = 0xC000_0080;
 const ENABLE_NO_EXECUTE: u64 = 1 << 11;
 const PAGE_ATTRIBUTES: u32 = 0x277;
-const WRITE_COMBINING: u64 = 1;
+/// The memory types that page table entries can choose from, one byte each. This
+/// is the standard list, except that entry 4 is write combining.
+const MEMORY_TYPES: u64 = 0x0007_0401_0007_0406;
 const CR0_WRITE_PROTECT: u64 = 1 << 16;
 const CR4_GLOBAL_PAGES: u64 = 1 << 7;
 const CR4_FIVE_LEVELS: u64 = 1 << 12;
@@ -388,14 +398,11 @@ unsafe fn activate(space: &AddressSpace) {
     // SAFETY: these settings only affect paging, and the caller promises that
     // `space` is complete.
     unsafe {
-        write_register(
+        registers::write(
             EXTENDED_FEATURES,
-            read_register(EXTENDED_FEATURES) | ENABLE_NO_EXECUTE,
+            registers::read(EXTENDED_FEATURES) | ENABLE_NO_EXECUTE,
         );
-        // Memory types come from a table of 8, one byte each. Entry 4 repeats
-        // entry 0 by default. The combine bits above select it.
-        let types = read_register(PAGE_ATTRIBUTES) & !(0xFF << 32);
-        write_register(PAGE_ATTRIBUTES, types | WRITE_COMBINING << 32);
+        registers::write(PAGE_ATTRIBUTES, MEMORY_TYPES);
 
         let cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
@@ -430,24 +437,42 @@ fn supports_no_execute() -> bool {
     __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & 1 << 20 != 0
 }
 
+/// Maps the registers of a device, at their own address.
+///
 /// # Safety
-/// The CPU must have this model-specific register.
-unsafe fn read_register(register: u32) -> u64 {
-    let (low, high): (u32, u32);
-    unsafe {
-        asm!("rdmsr", in("ecx") register, out("eax") low, out("edx") high,
-            options(nomem, nostack, preserves_flags));
+/// There must be a device at the address, and `init` must have run.
+pub unsafe fn map_device(
+    address: u64,
+    size: u64,
+    frames: &mut FrameAllocator,
+) -> Result<(), MapError> {
+    let mut space = KERNEL_SPACE.lock();
+    let space = space.as_mut().ok_or(MapError::NotMapped)?;
+    let end = address.checked_add(size).ok_or(MapError::OutOfRange)?;
+    let mut page = address / FRAME_SIZE * FRAME_SIZE;
+    while page < end {
+        // Small devices can share a page.
+        let wanted = Mapping {
+            physical: page,
+            access: Access::ReadWrite,
+            caching: Caching::Off,
+        };
+        if space.look_up(page) != Some(wanted) {
+            // SAFETY: the caller promises that this is a device, not memory.
+            unsafe {
+                space.map(
+                    page,
+                    page,
+                    FRAME_SIZE,
+                    Access::ReadWrite,
+                    Caching::Off,
+                    frames,
+                )?;
+            }
+        }
+        page += FRAME_SIZE;
     }
-    u64::from(high) << 32 | u64::from(low)
-}
-
-/// # Safety
-/// The CPU must have this model-specific register and accept the value.
-unsafe fn write_register(register: u32, value: u64) {
-    unsafe {
-        asm!("wrmsr", in("ecx") register, in("eax") value as u32, in("edx") (value >> 32) as u32,
-            options(nostack, preserves_flags));
-    }
+    Ok(())
 }
 
 /// Checks the tables, and that the CPU enforces them.

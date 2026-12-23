@@ -14,8 +14,10 @@ Early days. unoKernel boots, but it cannot run programs yet. So far it can:
 - catch CPU exceptions and report what went wrong
 - keep track of free physical memory and hand it out in 4 KiB frames
 - run on its own page tables, which stop code from being changed, data from being executed, and stacks from overflowing unnoticed
+- keep time with a timer interrupt, 100 times per second
+- take input from a PS/2 keyboard and show what you type (US layout)
 
-It has only been tested in QEMU, not on real hardware.
+It has only been tested in QEMU, not on real hardware. USB keyboards do not work yet, unless the firmware makes them look like PS/2 ones.
 
 ## Building and running
 
@@ -37,7 +39,9 @@ The script also runs on Linux with PowerShell 7. On Ubuntu, install `qemu-system
 | --- | --- |
 | `src/main.rs` | Startup, self tests and the panic handler |
 | `src/uefi.rs` | Talks to the firmware and shuts it down |
-| `src/cpu/` | Page tables, segments, exceptions and I/O ports |
+| `src/cpu/` | Page tables, segments, exceptions, interrupts, the timer and I/O ports |
+| `src/acpi.rs` | Finds the interrupt controllers and clocks |
+| `src/keyboard.rs` | PS/2 keyboard |
 | `src/frames.rs` | Physical memory allocator |
 | `src/screen.rs`, `src/screen/font.rs` | Text on the screen |
 | `src/serial.rs`, `src/log.rs` | Serial port, `print!` and `println!` |
