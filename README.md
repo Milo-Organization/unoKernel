@@ -2,15 +2,44 @@
 
 The kernel used in the miloOS project, by [Milo Organization](https://github.com/Milo-Organization).
 
+unoKernel is written from scratch in Rust for 64-bit x86 PCs with UEFI firmware. It is not based on Linux, GNU or any other kernel, and it uses no third-party libraries.
+
 ## Status
 
-Just getting started. There is no kernel code here yet, so there is nothing to build or run.
+Early days. unoKernel boots, but it cannot run programs yet. So far it can:
 
-## Getting the source
+- start directly from UEFI firmware, without a separate boot loader
+- take over the machine from the firmware
+- print text to the screen, in its own font, and to the serial port
+- catch CPU exceptions and report what went wrong
+- keep track of free physical memory and hand it out in 4 KiB frames
 
-```sh
+It has only been tested in QEMU, not on real hardware.
+
+## Building and running
+
+You need [Rust](https://rustup.rs) and [QEMU](https://www.qemu.org/download/). Rustup downloads the right compiler version by itself. The script below is for Windows PowerShell.
+
+```powershell
 git clone https://github.com/Milo-Organization/unoKernel.git
+cd unoKernel
+powershell -ExecutionPolicy Bypass -File tools\run.ps1
 ```
+
+Add `-Release` for an optimized build, or `-Test` to run the self tests without a window.
+
+## Source layout
+
+| Path | What it does |
+| --- | --- |
+| `src/main.rs` | Startup, self tests and the panic handler |
+| `src/uefi.rs` | Talks to the firmware and shuts it down |
+| `src/cpu/` | Segments, exceptions and I/O ports |
+| `src/frames.rs` | Physical memory allocator |
+| `src/screen.rs`, `src/screen/font.rs` | Text on the screen |
+| `src/serial.rs`, `src/log.rs` | Serial port, `print!` and `println!` |
+| `src/sync.rs` | Locks and boot-time globals |
+| `tools/run.ps1` | Builds the kernel and boots it in QEMU |
 
 ## License
 

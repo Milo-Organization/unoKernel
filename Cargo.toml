@@ -1,0 +1,20 @@
+[package]
+name = "unokernel"
+version = "0.1.0"
+edition = "2024"
+description = "The kernel used in the miloOS project"
+license = "Apache-2.0"
+repository = "https://github.com/Milo-Organization/unoKernel"
+publish = false
+
+[features]
+# Run the self tests, then power off the virtual machine with a result code.
+self-test = []
+# Cause a CPU fault on purpose, to check that faults are reported.
+fault-test = ["self-test"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
