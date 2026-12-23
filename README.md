@@ -29,6 +29,8 @@ powershell -ExecutionPolicy Bypass -File tools\run.ps1
 
 Add `-Release` for an optimized build, or `-Test` to run the self tests without a window.
 
+The script also runs on Linux with PowerShell 7. On Ubuntu, install `qemu-system-x86` and `ovmf`.
+
 ## Source layout
 
 | Path | What it does |
@@ -41,6 +43,18 @@ Add `-Release` for an optimized build, or `-Test` to run the self tests without 
 | `src/serial.rs`, `src/log.rs` | Serial port, `print!` and `println!` |
 | `src/sync.rs` | Locks and boot-time globals |
 | `tools/run.ps1` | Builds the kernel and boots it in QEMU |
+
+## Making a release
+
+1. Set the new version in `Cargo.toml`, and build once so that `Cargo.lock` follows.
+2. Write the notes in `releases/<version>/notes.md`. Any other file in that folder is attached to the release.
+3. Commit with a line like this in the commit message, and push to `main`:
+
+   ```text
+   Release: 0.2.0
+   ```
+
+GitHub then tests the kernel, builds it, and drafts the release. Look it over on the [releases page](https://github.com/Milo-Organization/unoKernel/releases) and publish it from there.
 
 ## License
 

@@ -1,0 +1,34 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          rustup toolchain install
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 ovmf
+      - name: Check the formatting
+        run: cargo fmt --check
+      - name: Check for common mistakes
+        run: |
+          cargo clippy -- -D warnings
+          cargo clippy --all-features -- -D warnings
+      - name: Test the debug build
+        shell: pwsh
+        run: tools/run.ps1 -Test
+      - name: Test the optimized build
+        shell: pwsh
+        run: tools/run.ps1 -Test -Release

@@ -1,0 +1,98 @@
+# Drafts a release when a commit on main asks for it. See "Making a release" in
+# the README.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  find:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      commit: ${{ steps.find.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Look for a release line in the new commits
+        id: find
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: bash .github/find-release.sh "$BEFORE" "$AFTER" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: find
+    if: needs.find.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.find.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.find.outputs.commit }}
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          rustup toolchain install
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 ovmf
+      - name: Test the optimized build
+        shell: pwsh
+        run: tools/run.ps1 -Test -Release
+      - name: Build and pack the kernel
+        run: |
+          # The tests leave a test build behind, so this has to come after them.
+          cargo build --release --locked
+          mkdir -p usb/EFI/BOOT out/files
+          cp target/x86_64-unknown-uefi/release/unokernel.efi usb/EFI/BOOT/BOOTX64.EFI
+          cp LICENSE NOTICE usb/
+          (cd usb && zip -r "../out/files/unokernel-$VERSION.zip" .)
+          cp "releases/$VERSION/notes.md" out/notes.md
+          find "releases/$VERSION" -type f ! -name notes.md -exec cp -t out/files {} +
+          (cd out/files && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .)
+          cat out/files/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: out
+          if-no-files-found: error
+
+  draft:
+    needs: [find, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Only this job may change anything, and it runs no code from the repository.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.find.outputs.version }}
+      COMMIT: ${{ needs.find.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - name: Draft the release
+        run: |
+          existing=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq ".[] | select(.tag_name == \"$VERSION\") | .html_url")
+          if [ -n "$existing" ]; then
+            echo "::error::Release $VERSION exists already: $existing. Delete it to draft it again."
+            exit 1
+          fi
+          url=$(gh release create "$VERSION" out/files/* --draft --target "$COMMIT" \
+            --title "uno $VERSION" --notes-file out/notes.md)
+          echo "Drafted [uno $VERSION]($url)." >> "$GITHUB_STEP_SUMMARY"

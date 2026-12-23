@@ -34,3 +34,6 @@
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Files to attach to a release are wanted, whatever their type
+!/releases/**

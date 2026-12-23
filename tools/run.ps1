@@ -3,6 +3,8 @@
 #   tools\run.ps1            boot in a window, with the serial output here
 #   tools\run.ps1 -Release   the same, with an optimized build
 #   tools\run.ps1 -Test      run the self tests without a window
+#
+# It also works on Linux with PowerShell 7, QEMU and OVMF installed.
 
 [CmdletBinding()] # refuses mistyped options
 param([switch]$Test, [switch]$Release)
@@ -20,10 +22,13 @@ function Find-Tool($name, $folder) {
     throw "$name was not found. Install it, or add it to PATH."
 }
 
-$cargo = Find-Tool 'cargo' (Join-Path $env:USERPROFILE '.cargo\bin')
-$qemu = Find-Tool 'qemu-system-x86_64' (Join-Path $env:ProgramFiles 'qemu')
-$firmware = Join-Path (Split-Path -Parent $qemu) 'share\edk2-x86_64-code.fd'
-if (-not (Test-Path -LiteralPath $firmware)) { throw "UEFI firmware was not found at $firmware" }
+$cargo = Find-Tool 'cargo' "$HOME/.cargo/bin"
+$qemu = Find-Tool 'qemu-system-x86_64' "$env:ProgramFiles/qemu"
+$firmware = @(
+    (Join-Path (Split-Path -Parent $qemu) 'share/edk2-x86_64-code.fd'), # QEMU for Windows
+    '/usr/share/OVMF/OVMF_CODE_4M.fd' # Debian and Ubuntu
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $firmware) { throw 'UEFI firmware for QEMU was not found.' }
 
 # Builds the kernel and lays it out the way the firmware expects to find it.
 # Returns the folder that QEMU runs in.
@@ -39,10 +44,10 @@ function Build-Kernel($name, $features) {
     if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
 
     $ErrorActionPreference = 'Stop'
-    $folder = Join-Path $root "target\boot\$profileName\$name"
-    $boot = Join-Path $folder 'esp\EFI\BOOT'
+    $folder = Join-Path $root "target/boot/$profileName/$name"
+    $boot = Join-Path $folder 'esp/EFI/BOOT'
     New-Item -ItemType Directory -Force $boot | Out-Null
-    Copy-Item -LiteralPath (Join-Path $root "target\x86_64-unknown-uefi\$profileName\unokernel.efi") `
+    Copy-Item -LiteralPath (Join-Path $root "target/x86_64-unknown-uefi/$profileName/unokernel.efi") `
         (Join-Path $boot 'BOOTX64.EFI')
     return $folder
 }
