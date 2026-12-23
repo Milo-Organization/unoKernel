@@ -11,3 +11,7 @@ Just getting started. There is no kernel code here yet, so there is nothing to b
 ```sh
 git clone https://github.com/Milo-Organization/unoKernel.git
 ```
+
+## License
+
+unoKernel is licensed under the [Apache License 2.0](LICENSE). You can use, change and share it, including commercially. If you distribute it or something based on it, include the license, keep the existing copyright notices, state which files you changed, and carry over the credit in [NOTICE](NOTICE).
