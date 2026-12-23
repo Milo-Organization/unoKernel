@@ -18,3 +18,4 @@ unoKernel is licensed under the [Apache License 2.0](LICENSE). You can use, chan
 
 ## Contributors
 rigatoni534 - Main developer (as of last update)
+WeWaffles - Secondary developer
