@@ -13,6 +13,7 @@ Early days. unoKernel boots, but it cannot run programs yet. So far it can:
 - print text to the screen, in its own font, and to the serial port
 - catch CPU exceptions and report what went wrong
 - keep track of free physical memory and hand it out in 4 KiB frames
+- run on its own page tables, which stop code from being changed, data from being executed, and stacks from overflowing unnoticed
 
 It has only been tested in QEMU, not on real hardware.
 
@@ -34,7 +35,7 @@ Add `-Release` for an optimized build, or `-Test` to run the self tests without 
 | --- | --- |
 | `src/main.rs` | Startup, self tests and the panic handler |
 | `src/uefi.rs` | Talks to the firmware and shuts it down |
-| `src/cpu/` | Segments, exceptions and I/O ports |
+| `src/cpu/` | Page tables, segments, exceptions and I/O ports |
 | `src/frames.rs` | Physical memory allocator |
 | `src/screen.rs`, `src/screen/font.rs` | Text on the screen |
 | `src/serial.rs`, `src/log.rs` | Serial port, `print!` and `println!` |

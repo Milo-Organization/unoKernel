@@ -1,25 +1,44 @@
 //! Everything specific to 64-bit x86 processors.
 
 mod exceptions;
+mod image;
+pub mod paging;
 pub mod port;
 mod segments;
 
+use crate::frames::FRAME_SIZE;
 use crate::sync::BootCell;
 use core::arch::asm;
 
-#[repr(C, align(16))]
-struct Stack<const N: usize>([u8; N]);
+/// Stacks grow down. The page below is not mapped, so that running out of stack
+/// is an error instead of overwriting whatever comes before it.
+#[repr(C, align(4096))]
+struct Stack<const N: usize> {
+    guard: [u8; FRAME_SIZE as usize],
+    memory: [u8; N],
+}
 
 impl<const N: usize> Stack<N> {
     const fn new() -> Self {
-        Self([0; N])
+        Self {
+            guard: [0; FRAME_SIZE as usize],
+            memory: [0; N],
+        }
     }
 }
 
 static KERNEL_STACK: BootCell<Stack<{ 128 * 1024 }>> = BootCell::new(Stack::new());
 
 fn top_of<const N: usize>(stack: &'static BootCell<Stack<N>>) -> u64 {
-    stack.as_ptr() as u64 + N as u64
+    stack.as_ptr() as u64 + size_of::<Stack<N>>() as u64
+}
+
+/// The name and guard page of every stack.
+fn guard_pages() -> [(&'static str, u64); 2] {
+    [
+        ("kernel stack", KERNEL_STACK.as_ptr() as u64),
+        ("critical stack", segments::critical_guard_page()),
+    ]
 }
 
 /// Leaves the firmware's stack for good and calls `entry` on the kernel's own.
@@ -54,6 +73,12 @@ pub unsafe fn init() {
     }
 }
 
+/// Makes sure that earlier writes reach the screen, and do not wait for more.
+pub fn flush_writes() {
+    // SAFETY: this only affects the order of writes.
+    unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+}
+
 pub fn disable_interrupts() {
     // SAFETY: turning interrupts off cannot break memory safety.
     unsafe { asm!("cli", options(nomem, nostack)) };
@@ -84,6 +109,19 @@ pub fn self_test() {
     unsafe { asm!("int3", inout("r12") marker => after_marker) };
     assert_eq!(exceptions::breakpoints_seen(), before + 1);
     assert_eq!(after_marker, marker, "registers must survive an exception");
+}
+
+/// Uses up the whole stack.
+pub fn overflow_stack() -> ! {
+    #[inline(never)]
+    fn recurse(depth: u64) -> u64 {
+        let filler = core::hint::black_box([depth; 32]);
+        if depth == u64::MAX {
+            return 0;
+        }
+        recurse(depth + 1) + filler[0]
+    }
+    unreachable!("the stack never ended: {}", recurse(0))
 }
 
 /// Reads an address that can never be valid, which raises a fault.

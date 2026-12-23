@@ -69,7 +69,8 @@ if (-not $Test) {
 # QEMU's exit code comes from `cpu::exit_vm`: 33 for success, 35 for a panic.
 $tests = @(
     @{ Name = 'self-test'; Exit = 33; Text = 'test: all passed' },
-    @{ Name = 'fault-test'; Exit = 35; Text = 'CPU exception 13: general protection fault' }
+    @{ Name = 'fault-test'; Exit = 35; Text = 'CPU exception 13: general protection fault' },
+    @{ Name = 'stack-test'; Exit = 35; Text = 'the kernel stack is full' }
 )
 $failed = 0
 try {

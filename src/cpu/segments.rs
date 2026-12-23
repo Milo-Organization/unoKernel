@@ -16,6 +16,10 @@ pub const CRITICAL_STACK: u8 = 1;
 
 static CRITICAL_STACK_MEMORY: BootCell<Stack<{ 32 * 1024 }>> = BootCell::new(Stack::new());
 
+pub fn critical_guard_page() -> u64 {
+    CRITICAL_STACK_MEMORY.as_ptr() as u64
+}
+
 #[repr(C, packed(4))]
 struct TaskState {
     reserved0: u32,

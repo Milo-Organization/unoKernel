@@ -56,11 +56,17 @@ extern "sysv64" fn kernel_main() -> ! {
         None => println!("screen: none, using serial only"),
     }
 
-    // SAFETY: conventional memory is unused and still identity mapped by the
-    // page tables the firmware left behind.
-    unsafe { FRAMES.lock().init(info.memory_map.regions()) }.expect("memory setup failed");
     let (free, total) = {
-        let frames = FRAMES.lock();
+        let mut frames = FRAMES.lock();
+        let regions = info.memory_map.regions();
+        // SAFETY: free memory is unused, and still identity mapped by the page
+        // tables the firmware left behind.
+        unsafe { frames.init(regions.clone()) }.expect("memory setup failed");
+        // SAFETY: runs once, and `info` came from the firmware.
+        unsafe { cpu::paging::init(info, &mut frames) }.expect("page table setup failed");
+        // SAFETY: the kernel has its own page tables, stack and CPU tables now,
+        // so nothing of the firmware's is left in use.
+        unsafe { frames.reclaim(regions) }.expect("memory is reclaimed once");
         (frames.free_frames(), frames.total_frames())
     };
     println!(
@@ -70,18 +76,20 @@ extern "sysv64" fn kernel_main() -> ! {
     );
 
     if cfg!(feature = "self-test") {
-        self_test();
+        self_test(info);
     }
 
     println!("ready");
     cpu::halt()
 }
 
-fn self_test() -> ! {
+fn self_test(info: &uefi::BootInfo) -> ! {
     cpu::self_test();
     println!("test: exceptions ok");
     frames::self_test(&mut FRAMES.lock());
     println!("test: frames ok");
+    cpu::paging::self_test(info, &mut FRAMES.lock());
+    println!("test: paging ok");
     let frame = FRAMES.lock().allocate().expect("a frame is free");
     // SAFETY: we own the frame, and it is identity mapped.
     screen::self_test(unsafe { &mut *(frame.address() as *mut [u32; 1024]) });
@@ -90,6 +98,10 @@ fn self_test() -> ! {
     if cfg!(feature = "fault-test") {
         println!("test: causing a fault on purpose");
         cpu::cause_fault();
+    }
+    if cfg!(feature = "stack-test") {
+        println!("test: using up the stack on purpose");
+        cpu::overflow_stack();
     }
     println!("test: all passed");
     cpu::exit_vm(true)

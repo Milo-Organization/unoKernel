@@ -139,16 +139,38 @@ struct MemoryDescriptor {
     attributes: u64,
 }
 
-const CONVENTIONAL_MEMORY: u32 = 7;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryKind {
+    /// Free for the kernel to take.
+    Free,
+    /// The firmware's leftovers, which include its page tables. Free once the
+    /// kernel runs on its own.
+    Reclaimable,
+    /// Real memory with something in it, such as the kernel itself.
+    InUse,
+    /// Not ordinary memory.
+    Unavailable,
+}
+
+impl MemoryKind {
+    /// Sorts the memory types that the UEFI specification numbers.
+    fn from_uefi(kind: u32) -> Self {
+        match kind {
+            7 => Self::Free,
+            3 | 4 => Self::Reclaimable, // boot services code and data
+            // The loaded kernel, runtime services, and hardware description.
+            1 | 2 | 5 | 6 | 9 | 10 => Self::InUse,
+            _ => Self::Unavailable,
+        }
+    }
+}
 
 /// A run of physical memory, counted in 4 KiB pages.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryRegion {
     pub start: u64,
     pub pages: u64,
-    /// True for free memory that the kernel may take. Memory holding the
-    /// kernel itself and the firmware's page tables is not usable.
-    pub usable: bool,
+    pub kind: MemoryKind,
 }
 
 const MAP_BYTES: usize = 64 * 1024;
@@ -171,7 +193,7 @@ impl MemoryMap {
                 MemoryRegion {
                     start: d.physical_start,
                     pages: d.pages,
-                    usable: d.kind == CONVENTIONAL_MEMORY,
+                    kind: MemoryKind::from_uefi(d.kind),
                 }
             })
     }

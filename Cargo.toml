@@ -12,6 +12,8 @@ publish = false
 self-test = []
 # Cause a CPU fault on purpose, to check that faults are reported.
 fault-test = ["self-test"]
+# Use up the stack on purpose, to check that it is caught.
+stack-test = ["self-test"]
 
 [profile.dev]
 panic = "abort"

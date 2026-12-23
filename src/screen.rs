@@ -2,7 +2,7 @@
 
 mod font;
 
-use core::{fmt, mem};
+use core::{fmt, mem, mem::size_of};
 
 const BACKGROUND: [u8; 3] = [0x10, 0x14, 0x1c];
 const FOREGROUND: [u8; 3] = [0xd8, 0xde, 0xe6];
@@ -44,6 +44,13 @@ pub struct Framebuffer {
     pub height: usize,
     pub stride: usize,
     pub format: PixelFormat,
+}
+
+impl Framebuffer {
+    /// The size of the screen memory.
+    pub fn bytes(&self) -> usize {
+        self.stride * self.height * size_of::<u32>()
+    }
 }
 
 // SAFETY: this only describes the memory. Writing to it is unsafe, and whoever
@@ -232,6 +239,7 @@ impl fmt::Write for Console {
                 _ => self.put(font_code(character)),
             }
         }
+        crate::cpu::flush_writes();
         Ok(())
     }
 }
@@ -295,6 +303,7 @@ impl fmt::Write for PanicScreen {
                 .replace(self.column, self.row, b' ', font_code(character));
             self.column += 1;
         }
+        crate::cpu::flush_writes();
         Ok(())
     }
 }

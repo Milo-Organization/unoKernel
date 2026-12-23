@@ -1,11 +1,12 @@
 //! CPU exceptions: what the processor raises when code does something wrong.
 
 use super::segments::{CRITICAL_STACK, KERNEL_CODE, TablePointer};
+use crate::frames::FRAME_SIZE;
 use crate::sync::BootCell;
 use crate::{print, println};
 use core::arch::{asm, naked_asm};
 use core::mem::size_of;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const NON_MASKABLE: usize = 2;
 const BREAKPOINT: usize = 3;
@@ -178,19 +179,93 @@ static ENTRIES: [unsafe extern "sysv64" fn(); 32] = entries!(
     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
 );
 
-extern "sysv64" fn handle(frame: &Frame) {
+/// Set while a test tries something that may fault.
+static PROBING: AtomicBool = AtomicBool::new(false);
+
+fn probe(attempt: unsafe extern "sysv64" fn(u64) -> u64, address: u64) -> bool {
+    PROBING.store(true, Ordering::Relaxed);
+    // SAFETY: a fault ends the attempt with 0. Otherwise it changes nothing.
+    let result = unsafe { attempt(address) };
+    PROBING.store(false, Ordering::Relaxed);
+    result == 1
+}
+
+/// Tests whether the CPU allows reading a byte.
+pub fn can_read(address: u64) -> bool {
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn attempt(_address: u64) -> u64 {
+        naked_asm!("mov al, [rdi]", "mov eax, 1", "ret")
+    }
+    probe(attempt, address)
+}
+
+/// Tests whether the CPU allows writing a byte, without changing it.
+pub fn can_write(address: u64) -> bool {
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn attempt(_address: u64) -> u64 {
+        naked_asm!("lock or byte ptr [rdi], 0", "mov eax, 1", "ret")
+    }
+    probe(attempt, address)
+}
+
+/// Tests whether the CPU allows running code. There must be a return
+/// instruction at the address.
+pub fn can_execute(address: u64) -> bool {
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn attempt(_address: u64) -> u64 {
+        naked_asm!("mov eax, 1", "jmp rdi")
+    }
+    probe(attempt, address)
+}
+
+/// Where a failed attempt continues. The attempts leave the stack alone, so
+/// this returns to `probe`.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn attempt_failed() {
+    naked_asm!("xor eax, eax", "ret")
+}
+
+fn describe_page_fault(frame: &Frame, address: u64) {
+    let attempt = match frame.error {
+        e if e & 1 << 4 != 0 => "running code",
+        e if e & 1 << 1 != 0 => "writing",
+        _ => "reading",
+    };
+    let reason = if frame.error & 1 != 0 {
+        "not allowed"
+    } else {
+        "nothing is mapped there"
+    };
+    println!("{attempt} at {address:#x}: {reason}");
+}
+
+extern "sysv64" fn handle(frame: &mut Frame) {
     let vector = frame.vector as usize;
     if vector == BREAKPOINT {
         BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    if vector == PAGE_FAULT && PROBING.swap(false, Ordering::Relaxed) {
+        frame.rip = attempt_failed as *const () as u64;
+        return;
+    }
     crate::log::start_panic();
     println!("\nCPU exception {vector}: {}", NAMES[vector]);
+    // The address of the last page fault.
+    let address: u64;
+    // SAFETY: reading CR2 has no side effects.
+    unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
     if vector == PAGE_FAULT {
-        let address: u64;
-        // SAFETY: reading CR2 has no side effects.
-        unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
-        println!("address: {address:#x}");
+        describe_page_fault(frame, address);
+    }
+    // Reporting the page fault needs the stack too, so running out of stack
+    // ends up as a double fault.
+    if vector == PAGE_FAULT || vector == DOUBLE_FAULT {
+        for (name, guard) in super::guard_pages() {
+            if address / FRAME_SIZE * FRAME_SIZE == guard {
+                println!("the {name} is full");
+            }
+        }
     }
     // Two per line, so that everything fits on a small screen.
     let registers = [
