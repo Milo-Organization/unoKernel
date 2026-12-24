@@ -1,5 +1,6 @@
 //! Everything specific to 64-bit x86 processors.
 
+pub mod context;
 mod exceptions;
 mod image;
 pub mod interrupts;
@@ -9,9 +10,13 @@ mod registers;
 mod segments;
 pub mod timer;
 
+pub use exceptions::Frame;
+
 use crate::frames::FRAME_SIZE;
 use crate::sync::BootCell;
+use crate::text::Text;
 use core::arch::asm;
+use core::arch::x86_64::__cpuid;
 
 /// Stacks grow down. The page below is not mapped, so that running out of stack
 /// is an error instead of overwriting whatever comes before it.
@@ -36,12 +41,36 @@ fn top_of<const N: usize>(stack: &'static BootCell<Stack<N>>) -> u64 {
     stack.as_ptr() as u64 + size_of::<Stack<N>>() as u64
 }
 
+/// How many tasks there can be at once, counting the kernel's own.
+pub const MAX_TASKS: usize = 16;
+
+type TaskStack = Stack<{ 64 * 1024 }>;
+
+/// One for each task, except that the first one stays on `KERNEL_STACK`.
+static TASK_STACKS: BootCell<[TaskStack; MAX_TASKS - 1]> =
+    BootCell::new([const { TaskStack::new() }; MAX_TASKS - 1]);
+
+fn task_stacks() -> impl Iterator<Item = u64> {
+    let first = TASK_STACKS.as_ptr() as u64;
+    (0..MAX_TASKS as u64 - 1).map(move |i| first + i * size_of::<TaskStack>() as u64)
+}
+
+/// The end of the stack that a task uses inside the kernel.
+pub fn task_stack_top(task: usize) -> u64 {
+    match task.checked_sub(1).and_then(|i| task_stacks().nth(i)) {
+        Some(stack) => stack + size_of::<TaskStack>() as u64,
+        None => top_of(&KERNEL_STACK),
+    }
+}
+
 /// The name and guard page of every stack.
-fn guard_pages() -> [(&'static str, u64); 2] {
+fn guard_pages() -> impl Iterator<Item = (&'static str, u64)> {
     [
         ("kernel stack", KERNEL_STACK.as_ptr() as u64),
         ("critical stack", segments::critical_guard_page()),
     ]
+    .into_iter()
+    .chain(task_stacks().map(|stack| ("stack of a task", stack)))
 }
 
 /// Leaves the firmware's stack for good and calls `entry` on the kernel's own.
@@ -74,6 +103,20 @@ pub unsafe fn init() {
         segments::init();
         exceptions::load();
     }
+}
+
+/// The name of this processor.
+pub fn name() -> Text {
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return Text::new("unknown".chars());
+    }
+    let bytes = (0x8000_0002..=0x8000_0004).flat_map(|part| {
+        let part = __cpuid(part);
+        [part.eax, part.ebx, part.ecx, part.edx]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+    });
+    Text::new(bytes.take_while(|&byte| byte != 0).map(char::from))
 }
 
 /// Makes sure that earlier writes reach the screen, and do not wait for more.

@@ -1,0 +1,18 @@
+# The library that programs for unoKernel use, and a few programs.
+[package]
+name = "uno"
+version = "0.2.0"
+edition = "2024"
+description = "Lets programs talk to unoKernel"
+license = "Apache-2.0"
+repository = "https://github.com/Milo-Organization/unoKernel"
+publish = false
+
+[profile.dev]
+opt-level = 1 # keeps the files small
+panic = "abort"
+strip = true
+
+[profile.release]
+panic = "abort"
+strip = true

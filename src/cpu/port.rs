@@ -11,6 +11,14 @@ pub unsafe fn write_u8(port: u16, value: u8) {
 }
 
 /// # Safety
+/// Writing to a port can make hardware do anything.
+pub unsafe fn write_u32(port: u16, value: u32) {
+    unsafe {
+        asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags))
+    };
+}
+
+/// # Safety
 /// Reading some ports changes the state of the hardware.
 pub unsafe fn read_u8(port: u16) -> u8 {
     let value;

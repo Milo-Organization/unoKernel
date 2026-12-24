@@ -237,18 +237,11 @@ pub unsafe fn enable() {
     unsafe { asm!("sti", options(nostack)) };
 }
 
-/// Sleeps until the next interrupt, unless `has_work` says not to. Interrupts
-/// must be on, and are on again afterwards.
-pub fn sleep_unless(has_work: impl Fn() -> bool) {
-    super::disable_interrupts();
-    // Interrupts are off, so nothing can arrive between this check and going to
-    // sleep. The CPU only takes interrupts again after the `hlt` has started.
-    // SAFETY: they were on before, so everything is ready for them.
-    unsafe {
-        if has_work() {
-            enable();
-        } else {
-            asm!("sti", "hlt", options(nostack));
-        }
-    }
+/// Sleeps until the next interrupt. If one came in while they were off, that
+/// ends the sleep at once, because the CPU only takes it after `hlt` has started.
+///
+/// # Safety
+/// The same as for `enable`. Interrupts must be off, and are off afterwards.
+pub unsafe fn sleep() {
+    unsafe { asm!("sti", "hlt", "cli", options(nostack)) };
 }

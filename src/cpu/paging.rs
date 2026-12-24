@@ -4,12 +4,16 @@
 //! memory that exists is mapped, code cannot be changed, and nothing but code
 //! can be executed.
 
+use super::context::VectorRegisters;
 use super::registers;
-use crate::frames::{FRAME_SIZE, FrameAllocator};
+use crate::abi::Error;
+use crate::frames::{FRAME_SIZE, Frame, FrameAllocator};
 use crate::sync::SpinLock;
-use crate::uefi::{BootInfo, MemoryKind};
+use crate::uefi::{BootInfo, Firmware, MemoryKind};
 use core::arch::asm;
+use core::ops::Range;
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const LARGE_PAGE: u64 = 2 * 1024 * 1024;
 
@@ -17,9 +21,16 @@ const LARGE_PAGE: u64 = 2 * 1024 * 1024;
 /// memory has to be below it to be identity mapped.
 const HALF: u64 = 1 << 47;
 
+/// The addresses that belong to programs, and lead somewhere else in each of
+/// them. No PC has physical memory or devices this far up. The range is what a
+/// single entry of the fourth level covers.
+pub const PROGRAMS: Range<u64> = 1 << 46..(1 << 46) + (1 << 39);
+
 // Bits of a page table entry.
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+/// Programs may use it, and not only the kernel.
+const FOR_PROGRAMS: u64 = 1 << 2;
 /// Both bits together turn caching off.
 const UNCACHED: u64 = 1 << 3 | 1 << 4;
 const LARGE: u64 = 1 << 7;
@@ -35,6 +46,8 @@ pub enum Access {
     ReadOnly,
     ReadWrite,
     Execute,
+    /// The firmware mixes code and data. Never used for the kernel itself.
+    Everything,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +150,9 @@ impl AddressSpace {
         {
             return Err(MapError::OutOfRange);
         }
+        if start < PROGRAMS.end && start + size > PROGRAMS.start {
+            return Err(MapError::OutOfRange);
+        }
         let mut done = 0;
         while done < size {
             let (from, to) = (start + done, physical + done);
@@ -172,6 +188,11 @@ impl AddressSpace {
         new: u64,
         frames: &mut FrameAllocator,
     ) -> Result<(), MapError> {
+        let shared = if PROGRAMS.contains(&address) {
+            FOR_PROGRAMS
+        } else {
+            0
+        };
         let mut table = self.root;
         for level in (level + 1..=self.levels).rev() {
             let entry = entry_of(table, address, level);
@@ -181,7 +202,7 @@ impl AddressSpace {
                 table = new_table(frames)?;
                 // The pages themselves decide what is allowed.
                 // SAFETY: as above.
-                unsafe { entry.write_volatile(table | PRESENT | WRITABLE) };
+                unsafe { entry.write_volatile(table | PRESENT | WRITABLE | shared) };
             } else if value & LARGE != 0 {
                 return Err(MapError::AlreadyMapped);
             } else {
@@ -195,7 +216,7 @@ impl AddressSpace {
             if entry.read_volatile() & PRESENT != 0 {
                 return Err(MapError::AlreadyMapped);
             }
-            entry.write_volatile(new);
+            entry.write_volatile(new | shared);
         }
         Ok(())
     }
@@ -244,6 +265,177 @@ impl AddressSpace {
         }
     }
 
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// The entry that leads to everything in `PROGRAMS`.
+    fn programs_entry(&self) -> *mut u64 {
+        let mut table = self.root;
+        if self.levels == 5 {
+            // SAFETY: this is one of our tables, and this entry always leads to
+            // the next one, because the kernel is there too.
+            table = unsafe { entry_of(table, PROGRAMS.start, 5).read_volatile() } & ADDRESS;
+        }
+        entry_of(table, PROGRAMS.start, 4)
+    }
+
+    /// Makes an address space for a program. It has the kernel in it, but only
+    /// the kernel can use that part.
+    pub fn for_program(frames: &mut FrameAllocator) -> Result<Self, MapError> {
+        let kernel = KERNEL_SPACE.lock();
+        let kernel = kernel.as_ref().ok_or(MapError::NotMapped)?;
+        // Copies only the top, so changes further down show up in all of them.
+        let mut copy = |table: u64| {
+            let new = new_table(frames)?;
+            // SAFETY: one is a table of the kernel, and the other one is ours.
+            unsafe { ptr::copy_nonoverlapping(table as *const u64, new as *mut u64, 512) };
+            Ok(new)
+        };
+        let space = Self {
+            root: copy(kernel.root)?,
+            levels: kernel.levels,
+        };
+        if space.levels == 5 {
+            // Everything we use is behind one entry, so it needs its own copy.
+            let entry = entry_of(space.root, PROGRAMS.start, 5);
+            // SAFETY: the table is ours, and nothing uses it yet.
+            unsafe {
+                match copy(entry.read_volatile() & ADDRESS) {
+                    Ok(lower) => entry.write_volatile(lower | PRESENT | WRITABLE | FOR_PROGRAMS),
+                    Err(error) => {
+                        frames.free(Frame::from_address(space.root));
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        // SAFETY: as above.
+        let entry = unsafe { space.programs_entry().read_volatile() };
+        assert_eq!(entry & PRESENT, 0, "the kernel is where programs go");
+        Ok(space)
+    }
+
+    /// Gives a new page of zeros to a program.
+    pub fn add_program_page(
+        &mut self,
+        address: u64,
+        access: Access,
+        frames: &mut FrameAllocator,
+    ) -> Result<(), MapError> {
+        if !address.is_multiple_of(FRAME_SIZE) {
+            return Err(MapError::Misaligned);
+        }
+        if !PROGRAMS.contains(&address) {
+            return Err(MapError::OutOfRange);
+        }
+        let page = new_table(frames)?;
+        let entry = page | flags(access, Caching::Normal, 0);
+        self.set(address, 1, entry, frames).inspect_err(|_| {
+            // SAFETY: the page is ours, and did not end up anywhere.
+            frames.free(unsafe { Frame::from_address(page) });
+        })
+    }
+
+    /// Frees everything that belongs to the program, and the tables themselves.
+    ///
+    /// # Safety
+    /// This must come from `for_program`, and must not be in use.
+    pub unsafe fn free(self, frames: &mut FrameAllocator) {
+        /// # Safety
+        /// The entry must lead to pages and tables that nothing uses.
+        unsafe fn free_below(entry: u64, level: u32, frames: &mut FrameAllocator) {
+            if entry & PRESENT == 0 {
+                return;
+            }
+            let address = entry & ADDRESS;
+            // SAFETY: the caller promises that these are ours. Programs never
+            // have large pages, so level 1 is always the end.
+            unsafe {
+                if level > 0 {
+                    for i in 0..512 {
+                        let below = (address as *const u64).add(i).read_volatile();
+                        free_below(below, level - 1, frames);
+                    }
+                }
+                frames.free(Frame::from_address(address));
+            }
+        }
+        // SAFETY: the caller promises that nothing uses this.
+        unsafe {
+            free_below(self.programs_entry().read_volatile(), 3, frames);
+            if self.levels == 5 {
+                let lower = entry_of(self.root, PROGRAMS.start, 5).read_volatile() & ADDRESS;
+                frames.free(Frame::from_address(lower));
+            }
+            frames.free(Frame::from_address(self.root));
+        }
+    }
+
+    /// Goes through a range of a program's memory, and calls `action` with where
+    /// each part really is, how far into the range that is, and how long.
+    fn visit_program(
+        &self,
+        address: u64,
+        length: usize,
+        is_allowed: impl Fn(Access) -> bool,
+        mut action: impl FnMut(*mut u8, usize, usize),
+    ) -> Result<(), Error> {
+        let mut done = 0;
+        while done < length {
+            let at = address.checked_add(done as u64).ok_or(Error::BadAddress)?;
+            let page = Some(at)
+                .filter(|at| PROGRAMS.contains(at))
+                .and_then(|at| self.look_up(at))
+                .filter(|page| is_allowed(page.access))
+                .ok_or(Error::BadAddress)?;
+            let left_in_page = (FRAME_SIZE - at % FRAME_SIZE) as usize;
+            let part = left_in_page.min(length - done);
+            action(page.physical as *mut u8, done, part);
+            done += part;
+        }
+        Ok(())
+    }
+
+    /// Copies from the memory of a program.
+    pub fn read_program(&self, address: u64, buffer: &mut [u8]) -> Result<(), Error> {
+        let to = buffer.as_mut_ptr();
+        self.visit_program(
+            address,
+            buffer.len(),
+            |_| true,
+            |from, done, length| {
+                // SAFETY: the page belongs to the program, which is not running, and
+                // `done + length` never goes past the end of the buffer.
+                unsafe { ptr::copy_nonoverlapping(from, to.add(done), length) };
+            },
+        )
+    }
+
+    /// Copies to the memory of a program, if the program itself could do that.
+    pub fn write_program(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
+        self.copy_to_program(address, data, |access| access == Access::ReadWrite)
+    }
+
+    /// The same, but also for memory that the program itself may not change.
+    pub fn fill_program(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
+        self.copy_to_program(address, data, |_| true)
+    }
+
+    fn copy_to_program(
+        &mut self,
+        address: u64,
+        data: &[u8],
+        is_allowed: impl Fn(Access) -> bool,
+    ) -> Result<(), Error> {
+        // Check all of it first, so that nothing changes if part of it is wrong.
+        self.visit_program(address, data.len(), &is_allowed, |_, _, _| {})?;
+        self.visit_program(address, data.len(), is_allowed, |to, done, length| {
+            // SAFETY: as in `read_program`.
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr().add(done), to, length) };
+        })
+    }
+
     pub fn look_up(&self, address: u64) -> Option<Mapping> {
         let (entry, size) = self.find(address)?;
         // SAFETY: the entry is in one of our tables.
@@ -256,7 +448,8 @@ impl AddressSpace {
         Some(Mapping {
             physical: (value & ADDRESS & !(size - 1)) + address % size,
             access: match (value & WRITABLE != 0, value & NO_EXECUTE == 0) {
-                (true, _) => Access::ReadWrite,
+                (true, true) => Access::Everything,
+                (true, false) => Access::ReadWrite,
                 (false, true) => Access::Execute,
                 (false, false) => Access::ReadOnly,
             },
@@ -276,6 +469,7 @@ fn flags(access: Access, caching: Caching, combine: u64) -> u64 {
         Access::ReadOnly => NO_EXECUTE,
         Access::ReadWrite => WRITABLE | NO_EXECUTE,
         Access::Execute => 0,
+        Access::Everything => WRITABLE,
     };
     let caching = match caching {
         Caching::Normal => 0,
@@ -300,7 +494,7 @@ fn entry_of(table: u64, address: u64, level: u32) -> *mut u64 {
 }
 
 fn new_table(frames: &mut FrameAllocator) -> Result<u64, MapError> {
-    // The frame now belongs to the page tables, which are never freed.
+    // The frame now belongs to the page tables. Only `free` gives any back.
     let address = frames.allocate().ok_or(MapError::OutOfMemory)?.address();
     // SAFETY: the frame is ours, and identity mapped.
     unsafe { ptr::write_bytes(address as *mut u8, 0, FRAME_SIZE as usize) };
@@ -308,6 +502,53 @@ fn new_table(frames: &mut FrameAllocator) -> Result<u64, MapError> {
 }
 
 static KERNEL_SPACE: SpinLock<Option<AddressSpace>> = SpinLock::new(None);
+
+/// Physical address of the top table of an address space that is only in use
+/// while the firmware runs. Its code needs access that the kernel never gets.
+static FIRMWARE_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// Physical address of the kernel's top table.
+pub fn kernel_root() -> u64 {
+    KERNEL_SPACE.lock().as_ref().map_or(0, |space| space.root)
+}
+
+/// Leaves the address space of a program.
+pub fn use_kernel_space() {
+    let root = kernel_root();
+    assert_ne!(root, 0, "paging is set up");
+    // SAFETY: it has everything that the kernel uses.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+}
+
+/// Runs something that calls the firmware. It must not use devices.
+pub fn in_firmware_space<R>(action: impl FnOnce() -> R) -> R {
+    let root = FIRMWARE_ROOT.load(Ordering::Relaxed);
+    assert_ne!(root, 0, "paging is set up");
+    // The firmware may change these, and they can belong to a program.
+    let mut vectors = VectorRegisters::new();
+    vectors.save();
+    let (flags, kernel_root): (u64, u64);
+    // SAFETY: both address spaces have the kernel and its memory in the same
+    // place. Interrupts stay off, because their handlers use devices, which are
+    // only mapped in the kernel's.
+    unsafe {
+        asm!(
+            "pushfq", "pop {flags}", "cli",
+            "mov {kernel}, cr3", "mov cr3, {root}",
+            flags = out(reg) flags,
+            kernel = out(reg) kernel_root,
+            root = in(reg) root,
+        );
+        let result = action();
+        asm!(
+            "mov cr3, {kernel}", "push {flags}", "popfq",
+            kernel = in(reg) kernel_root,
+            flags = in(reg) flags,
+        );
+        vectors.load();
+        result
+    }
+}
 
 /// Builds the kernel's address space and switches to it. The firmware's page
 /// tables are out of use afterwards.
@@ -317,6 +558,23 @@ static KERNEL_SPACE: SpinLock<Option<AddressSpace>> = SpinLock::new(None);
 /// describe this machine.
 pub unsafe fn init(info: &BootInfo, frames: &mut FrameAllocator) -> Result<(), MapError> {
     assert!(supports_no_execute(), "this CPU cannot protect data pages");
+    let space = build(info, false, frames)?;
+    let firmware_space = build(info, true, frames)?;
+
+    // SAFETY: everything the kernel uses is mapped where it was before.
+    unsafe { activate(&space) };
+    *KERNEL_SPACE.lock() = Some(space);
+    FIRMWARE_ROOT.store(firmware_space.root, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Maps the kernel, the screen and all memory. For the firmware, it adds what
+/// that needs.
+fn build(
+    info: &BootInfo,
+    for_firmware: bool,
+    frames: &mut FrameAllocator,
+) -> Result<AddressSpace, MapError> {
     let mut space = AddressSpace::new(paging_levels(), frames)?;
 
     // The kernel's own sections go first, because the first mapping wins.
@@ -352,9 +610,15 @@ pub unsafe fn init(info: &BootInfo, frames: &mut FrameAllocator) -> Result<(), M
     // Then everything else that is real memory. Page 0 stays out, so that using
     // a null pointer is always caught.
     for region in info.memory_map.regions() {
-        if region.kind == MemoryKind::Unavailable || region.pages == 0 {
-            continue;
-        }
+        let (access, caching) = match (region.kind, region.used_by) {
+            _ if region.pages == 0 => continue,
+            (MemoryKind::Unavailable, Firmware::Data) if for_firmware => {
+                (Access::ReadWrite, Caching::Off)
+            }
+            (MemoryKind::Unavailable, _) => continue,
+            (_, Firmware::Code) if for_firmware => (Access::Everything, Caching::Normal),
+            _ => (Access::ReadWrite, Caching::Normal),
+        };
         let size = region.pages.checked_mul(FRAME_SIZE);
         let end = size.and_then(|size| region.start.checked_add(size));
         let end = end.ok_or(MapError::OutOfRange)?;
@@ -364,8 +628,8 @@ pub unsafe fn init(info: &BootInfo, frames: &mut FrameAllocator) -> Result<(), M
                 start,
                 start,
                 end - start,
-                Access::ReadWrite,
-                Caching::Normal,
+                access,
+                caching,
                 Existing::Keep,
                 frames,
             )?;
@@ -375,11 +639,7 @@ pub unsafe fn init(info: &BootInfo, frames: &mut FrameAllocator) -> Result<(), M
         // SAFETY: guard pages exist to never be used.
         unsafe { space.unmap(guard)? };
     }
-
-    // SAFETY: everything the kernel uses is mapped where it was before.
-    unsafe { activate(&space) };
-    *KERNEL_SPACE.lock() = Some(space);
-    Ok(())
+    Ok(space)
 }
 
 const EXTENDED_FEATURES: u32 = 0xC000_0080;
@@ -598,6 +858,8 @@ fn test_mapping(space: &mut AddressSpace, frames: &mut FrameAllocator) {
         (START - page, 0, 2 * page, MapError::OutOfRange),
         (0u64.wrapping_sub(page), 0, 2 * page, MapError::OutOfRange),
         (START, 1 << 52, page, MapError::OutOfRange),
+        (PROGRAMS.start, 0, page, MapError::OutOfRange),
+        (PROGRAMS.end - page, 0, page, MapError::OutOfRange),
     ] {
         let result = map(space, start, physical, size, Access::ReadOnly);
         assert_eq!(result, Err(error), "mapping {start:#x}");

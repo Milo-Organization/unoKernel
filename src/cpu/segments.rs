@@ -9,7 +9,10 @@ use core::mem::size_of;
 
 pub const KERNEL_CODE: u16 = 0x08;
 const KERNEL_DATA: u16 = 0x10;
-const TASK_STATE: u16 = 0x18;
+/// For programs. The lowest two bits say how little they are trusted.
+pub const PROGRAM_DATA: u16 = 0x18 | 3;
+pub const PROGRAM_CODE: u16 = 0x20 | 3;
+const TASK_STATE: u16 = 0x28;
 
 /// Which entry of the interrupt stack table critical faults use (1 to 7).
 pub const CRITICAL_STACK: u8 = 1;
@@ -43,9 +46,27 @@ static TASK_STATE_SEGMENT: BootCell<TaskState> = BootCell::new(TaskState {
     io_map_base: size_of::<TaskState>() as u16,
 });
 
-/// Null, kernel code, kernel data, and a task state entry that takes two slots.
-static TABLE: BootCell<[u64; 5]> =
-    BootCell::new([0, 0x00AF_9B00_0000_FFFF, 0x00CF_9300_0000_FFFF, 0, 0]);
+/// Null, code and data for the kernel, data and code for programs, and a task
+/// state entry that takes two slots.
+static TABLE: BootCell<[u64; 7]> = BootCell::new([
+    0,
+    0x00AF_9B00_0000_FFFF,
+    0x00CF_9300_0000_FFFF,
+    0x00CF_F300_0000_FFFF,
+    0x00AF_FB00_0000_FFFF,
+    0,
+    0,
+]);
+
+/// Picks the stack for interrupts that arrive while a program runs.
+///
+/// # Safety
+/// Interrupts must be off, and `top` must be the end of the running task's own
+/// stack.
+pub unsafe fn use_kernel_stack(top: u64) {
+    // SAFETY: with interrupts off, nobody else uses this.
+    unsafe { TASK_STATE_SEGMENT.get_mut().privilege_stacks[0] = top };
+}
 
 /// The operand of the `lgdt` and `lidt` instructions.
 #[repr(C, packed)]
@@ -65,14 +86,14 @@ pub unsafe fn init() {
         let base = TASK_STATE_SEGMENT.as_ptr() as u64;
         let limit = size_of::<TaskState>() as u64 - 1;
         let table = TABLE.get_mut();
-        table[3] = limit
+        table[5] = limit
             | (base & 0x00FF_FFFF) << 16
             | 0x89 << 40 // present, available 64-bit task state
             | (base >> 24 & 0xFF) << 56;
-        table[4] = base >> 32;
+        table[6] = base >> 32;
 
         let pointer = TablePointer {
-            limit: size_of::<[u64; 5]>() as u16 - 1,
+            limit: size_of::<[u64; 7]>() as u16 - 1,
             base: TABLE.as_ptr() as u64,
         };
         asm!(

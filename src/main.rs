@@ -7,15 +7,26 @@
 #![no_std]
 #![no_main]
 
+mod abi;
 mod acpi;
 mod cpu;
+mod disk;
+mod firmware;
 mod frames;
 mod keyboard;
 mod log;
+mod pci;
+mod program;
 mod screen;
 mod serial;
+mod shell;
+mod smbios;
 mod sync;
+mod syscall;
+mod task;
+mod text;
 mod uefi;
+mod usb;
 
 use core::panic::PanicInfo;
 use sync::{BootCell, SpinLock};
@@ -64,6 +75,15 @@ extern "sysv64" fn kernel_main() -> ! {
         // SAFETY: the firmware gave us the address. Its page tables, which map
         // all of its memory, are still in use.
         .and_then(|root| unsafe { acpi::read_hardware(root) });
+    // SAFETY: as above.
+    let device = info
+        .smbios
+        .and_then(|entry| unsafe { smbios::read_device(entry) });
+    // SAFETY: this runs once, and the address came from the firmware.
+    unsafe {
+        firmware::init(info.runtime_services);
+        program::init(info.programs);
+    }
 
     let (free, total) = {
         let mut frames = FRAMES.lock();
@@ -87,18 +107,23 @@ extern "sysv64" fn kernel_main() -> ! {
     // SAFETY: runs once, with interrupts off and our own page tables in use.
     match hardware.and_then(|hardware| unsafe { start_devices(&hardware) }.map(|()| hardware)) {
         Ok(hardware) => {
+            let system = shell::System {
+                info,
+                hardware: &hardware,
+                device,
+            };
             if cfg!(feature = "self-test") {
-                self_test(info, &hardware);
+                self_test(&system);
             }
-            println!("ready");
-            echo_keys()
+            println!("ready, type \"help\" for a list of commands\n");
+            shell::run(&system)
         }
         Err(problem) => panic!("cannot use interrupts: {problem}"),
     }
 }
 
-/// Turns on interrupts, the timer and the keyboard. The kernel can go on without
-/// the last two.
+/// Turns on interrupts and starts the drivers. The kernel can go on without any
+/// device, but it needs a timer for programs, disks and USB.
 ///
 /// # Safety
 /// Must be called once, with interrupts off, after the page tables are set up.
@@ -117,39 +142,22 @@ unsafe fn start_devices(hardware: &acpi::Hardware) -> Result<(), &'static str> {
             Ok(()) => println!("keyboard: ready"),
             Err(problem) => println!("keyboard: none, {problem}"),
         }
+        task::init();
         interrupts::enable();
+    }
+    task::add_kernel_task("keyboard", keyboard::run).map_err(|_| "there are too many tasks")?;
+    if timer::is_running() {
+        // SAFETY: tasks and the timer are running, and this runs once.
+        unsafe {
+            usb::init();
+            disk::init();
+        }
     }
     Ok(())
 }
 
-/// Shows what is typed, until there is something better to do with it.
-fn echo_keys() -> ! {
-    // How much of the current line can be erased.
-    let mut typed = 0;
-    loop {
-        while let Some(key) = keyboard::next_key() {
-            match key {
-                keyboard::Key::Character(character) => {
-                    print!("{character}");
-                    typed += 1;
-                }
-                keyboard::Key::Enter => {
-                    println!();
-                    typed = 0;
-                }
-                keyboard::Key::Backspace if typed > 0 => {
-                    print!("\u{8}");
-                    typed -= 1;
-                }
-                keyboard::Key::Backspace => {}
-            }
-        }
-        log::show_cursor(cpu::timer::milliseconds() % 1000 < 500);
-        cpu::interrupts::sleep_unless(keyboard::has_input);
-    }
-}
-
-fn self_test(info: &uefi::BootInfo, hardware: &acpi::Hardware) -> ! {
+fn self_test(system: &shell::System) -> ! {
+    let shell::System { info, hardware, .. } = system;
     cpu::self_test();
     println!("test: exceptions ok");
     frames::self_test(&mut FRAMES.lock());
@@ -165,6 +173,17 @@ fn self_test(info: &uefi::BootInfo, hardware: &acpi::Hardware) -> ! {
     println!("test: timer ok");
     keyboard::self_test();
     println!("test: keyboard ok");
+    smbios::self_test();
+    firmware::self_test();
+    println!("test: firmware ok");
+    usb::self_test();
+    println!("test: usb ok");
+    disk::self_test();
+    println!("test: disks ok");
+    program::self_test();
+    println!("test: programs ok");
+    shell::self_test(system);
+    println!("test: shell ok");
     assert_eq!(cpu::interrupts::unexpected_seen(), 0);
     if cfg!(feature = "fault-test") {
         println!("test: causing a fault on purpose");
@@ -173,6 +192,10 @@ fn self_test(info: &uefi::BootInfo, hardware: &acpi::Hardware) -> ! {
     if cfg!(feature = "stack-test") {
         println!("test: using up the stack on purpose");
         cpu::overflow_stack();
+    }
+    if cfg!(feature = "poweroff-test") {
+        shell::execute(system, "poweroff");
+        cpu::exit_vm(false);
     }
     println!("test: all passed");
     cpu::exit_vm(true)

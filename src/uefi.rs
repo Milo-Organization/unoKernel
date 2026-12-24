@@ -1,8 +1,14 @@
 //! The small part of UEFI the kernel needs: find the screen, get the memory
 //! map, and shut the firmware down. Layouts follow the UEFI specification.
 
+mod files;
+
+pub use files::ProgramFile;
+
 use crate::screen::{Framebuffer, PixelFormat};
+use crate::text::Text;
 use core::ffi::c_void;
+use core::fmt;
 use core::mem::{offset_of, size_of};
 use core::ptr;
 
@@ -15,7 +21,7 @@ const LOAD_ERROR: Status = ERROR | 1;
 const INVALID_PARAMETER: Status = ERROR | 2;
 
 #[repr(C)]
-struct TableHeader {
+pub struct TableHeader {
     signature: u64,
     revision: u32,
     header_size: u32,
@@ -54,6 +60,8 @@ type GetMemoryMap = unsafe extern "efiapi" fn(
     descriptor_size: *mut usize,
     descriptor_version: *mut u32,
 ) -> Status;
+type AllocatePages =
+    unsafe extern "efiapi" fn(how: u32, kind: u32, pages: usize, address: *mut u64) -> Status;
 type ExitBootServices = unsafe extern "efiapi" fn(image: Handle, key: usize) -> Status;
 type HandleProtocol = unsafe extern "efiapi" fn(
     handle: Handle,
@@ -74,7 +82,9 @@ const SEARCH_BY_PROTOCOL: u32 = 2;
 #[repr(C)]
 struct BootServices {
     header: TableHeader,
-    _task_priority_and_pages: [usize; 4],
+    _task_priority: [usize; 2],
+    allocate_pages: AllocatePages,
+    _free_pages: usize,
     get_memory_map: GetMemoryMap,
     _pool_events_and_installing: [usize; 11],
     handle_protocol: HandleProtocol,
@@ -85,9 +95,11 @@ struct BootServices {
 }
 
 const _: () = {
+    assert!(offset_of!(SystemTable, runtime_services) == 88);
     assert!(offset_of!(SystemTable, boot_services) == 96);
     assert!(offset_of!(SystemTable, tables) == 112);
     assert!(size_of::<ConfigurationTable>() == 24);
+    assert!(offset_of!(BootServices, allocate_pages) == 40);
     assert!(offset_of!(BootServices, get_memory_map) == 56);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
     assert!(offset_of!(BootServices, exit_boot_services) == 232);
@@ -96,7 +108,7 @@ const _: () = {
 
 #[repr(C)]
 #[derive(PartialEq, Eq)]
-struct Guid(u32, u16, u16, [u8; 8]);
+pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 
 const GRAPHICS_OUTPUT: Guid = Guid(
     0x9042_a9de,
@@ -111,6 +123,22 @@ const ACPI: Guid = Guid(
     0x11d3,
     [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
 );
+
+/// Two versions of the same thing, the newer one first.
+const SMBIOS: [Guid; 2] = [
+    Guid(
+        0xf2fd_1544,
+        0x9794,
+        0x4a2c,
+        [0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94],
+    ),
+    Guid(
+        0xeb9d_2d31,
+        0x2d88,
+        0x11d3,
+        [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
+    ),
+];
 
 /// Marks the devices the firmware shows its own text on.
 const CONSOLE_OUT_DEVICE: Guid = Guid(
@@ -190,7 +218,20 @@ pub struct MemoryRegion {
     pub start: u64,
     pub pages: u64,
     pub kind: MemoryKind,
+    pub used_by: Firmware,
 }
+
+/// What the firmware still needs a region for after it hands over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Firmware {
+    Nothing,
+    Code,
+    Data,
+}
+
+/// The attribute of regions that runtime services use.
+const NEEDED_LATER: u64 = 1 << 63;
+const RUNTIME_CODE: u32 = 5;
 
 const MAP_BYTES: usize = 64 * 1024;
 
@@ -213,6 +254,11 @@ impl MemoryMap {
                     start: d.physical_start,
                     pages: d.pages,
                     kind: MemoryKind::from_uefi(d.kind),
+                    used_by: match (d.attributes & NEEDED_LATER != 0, d.kind) {
+                        (false, _) => Firmware::Nothing,
+                        (true, RUNTIME_CODE) => Firmware::Code,
+                        (true, _) => Firmware::Data,
+                    },
                 }
             })
     }
@@ -223,6 +269,30 @@ pub struct BootInfo {
     pub memory_map: &'static MemoryMap,
     /// Address of the ACPI root pointer.
     pub acpi: Option<u64>,
+    /// Address of the SMBIOS entry point.
+    pub smbios: Option<u64>,
+    /// Address of the runtime services.
+    pub runtime_services: Option<u64>,
+    /// Who made the firmware.
+    pub firmware: Text,
+    pub uefi_version: Version,
+    pub programs: &'static [ProgramFile],
+}
+
+/// The version of the UEFI specification that the firmware follows.
+#[derive(Clone, Copy)]
+pub struct Version(u32);
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // The lower half has two parts, as in 2.3.1.
+        let (major, minor) = (self.0 >> 16, self.0 & 0xFFFF);
+        write!(f, "{major}.{}", minor / 10)?;
+        if minor % 10 != 0 {
+            write!(f, ".{}", minor % 10)?;
+        }
+        Ok(())
+    }
 }
 
 static MEMORY_MAP: crate::sync::BootCell<MemoryMap> = crate::sync::BootCell::new(MemoryMap {
@@ -252,7 +322,14 @@ pub unsafe fn take_over(image: Handle, table: *const SystemTable) -> Result<Boot
         unsafe { crate::log::prepare_panic_screen(framebuffer) };
     }
     // SAFETY: `table` is not null, since it led to the boot services.
-    let acpi = unsafe { find_acpi(&*table) };
+    let table = unsafe { &*table };
+    // SAFETY: it is the firmware's own table.
+    let (acpi, smbios, firmware) = unsafe {
+        let smbios = SMBIOS.iter().find_map(|kind| find_table(table, kind));
+        (find_table(table, &ACPI), smbios, read_vendor(table))
+    };
+    // SAFETY: the firmware is still in charge, and this runs once.
+    let programs = unsafe { files::load_programs(boot, image) };
     // SAFETY: this is the only reference, since `take_over` runs once.
     let map = unsafe { MEMORY_MAP.get_mut() };
 
@@ -292,6 +369,11 @@ pub unsafe fn take_over(image: Handle, table: *const SystemTable) -> Result<Boot
                 framebuffer,
                 memory_map: map,
                 acpi,
+                smbios,
+                runtime_services: Some(table.runtime_services as u64).filter(|&a| a != 0),
+                firmware,
+                uefi_version: Version(table.header.revision),
+                programs,
             });
         }
     }
@@ -303,7 +385,7 @@ pub unsafe fn take_over(image: Handle, table: *const SystemTable) -> Result<Boot
 
 /// # Safety
 /// `table` must be the firmware's live system table.
-unsafe fn find_acpi(table: &SystemTable) -> Option<u64> {
+unsafe fn find_table(table: &SystemTable, kind: &Guid) -> Option<u64> {
     if table.tables.is_null() {
         return None;
     }
@@ -311,9 +393,20 @@ unsafe fn find_acpi(table: &SystemTable) -> Option<u64> {
     let tables = unsafe { core::slice::from_raw_parts(table.tables, table.table_count) };
     tables
         .iter()
-        .find(|table| table.kind == ACPI)
+        .find(|table| table.kind == *kind)
         .map(|table| table.address)
         .filter(|&address| address != 0)
+}
+
+/// # Safety
+/// `table` must be the firmware's live system table.
+unsafe fn read_vendor(table: &SystemTable) -> Text {
+    let vendor = table.firmware_vendor;
+    if vendor.is_null() {
+        return Text::EMPTY;
+    }
+    // SAFETY: the text ends with a zero, where `Text` stops reading.
+    Text::from_utf16((0..64).map(|i| unsafe { vendor.add(i).read_unaligned() }))
 }
 
 /// Looks for a screen we can draw on. There can be several graphics outputs, and

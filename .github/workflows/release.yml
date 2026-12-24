@@ -54,7 +54,11 @@ jobs:
         run: |
           # The tests leave a test build behind, so this has to come after them.
           cargo build --release --locked
-          mkdir -p usb/EFI/BOOT out/files
+          (cd programs && cargo build --release --locked)
+          mkdir -p usb/EFI/BOOT usb/programs out/files
+          for program in hello count note; do
+            cp "programs/target/x86_64-unknown-none/release/$program" usb/programs/
+          done
           cp target/x86_64-unknown-uefi/release/unokernel.efi usb/EFI/BOOT/BOOTX64.EFI
           cp LICENSE NOTICE usb/
           (cd usb && zip -r "../out/files/unokernel-$VERSION.zip" .)

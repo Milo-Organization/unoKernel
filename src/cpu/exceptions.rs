@@ -1,11 +1,12 @@
 //! CPU exceptions: what the processor raises when code does something wrong.
 //! Hardware interrupts come in the same way, and are passed on from here.
 
-use super::interrupts;
-use super::segments::{CRITICAL_STACK, KERNEL_CODE, TablePointer};
+use super::segments::{self, CRITICAL_STACK, KERNEL_CODE, TablePointer};
+use super::{context, interrupts};
+use crate::abi::Ending;
 use crate::frames::FRAME_SIZE;
 use crate::sync::BootCell;
-use crate::{print, println};
+use crate::{print, println, syscall, task};
 use core::arch::{asm, naked_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -80,9 +81,10 @@ pub fn breakpoints_seen() -> usize {
     BREAKPOINTS.load(Ordering::Relaxed)
 }
 
-/// The interrupted program's state, in the order `common_entry` pushes it.
+/// The state of the interrupted code, in the order `common_entry` pushes it.
 #[repr(C)]
-struct Frame {
+#[derive(Default)]
+pub struct Frame {
     r15: u64,
     r14: u64,
     r13: u64,
@@ -107,12 +109,42 @@ struct Frame {
     ss: u64,
 }
 
+impl Frame {
+    /// What a program starts with. See `abi.rs` for the registers.
+    pub fn for_program(entry: u64, stack: u64, argument: (u64, u64)) -> Self {
+        Self {
+            rdi: argument.0,
+            rsi: argument.1,
+            rip: entry,
+            cs: segments::PROGRAM_CODE.into(),
+            rflags: 0x202, // interrupts on
+            rsp: stack,
+            ss: segments::PROGRAM_DATA.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The number and the arguments of a system call.
+    pub fn system_call(&self) -> (u64, [u64; 4]) {
+        (self.rax, [self.rdi, self.rsi, self.rdx, self.r10])
+    }
+
+    pub fn set_result(&mut self, result: u64) {
+        self.rax = result;
+    }
+
+    /// Was a program running, and not the kernel?
+    fn is_from_program(&self) -> bool {
+        self.cs & 3 == 3
+    }
+}
+
 /// Saves the registers, calls `handle`, and resumes the interrupted code.
 ///
 /// The CPU aligns the stack to 16 bytes and pushes 5 values. With the error
 /// code, the vector and 15 registers that makes 22, so `call` is aligned too.
 #[unsafe(naked)]
-unsafe extern "sysv64" fn common_entry() {
+pub unsafe extern "sysv64" fn common_entry() {
     naked_asm!(
         "push rax",
         "push rbx",
@@ -132,6 +164,16 @@ unsafe extern "sysv64" fn common_entry() {
         "cld",
         "mov rdi, rsp",
         "call {handle}",
+        "jmp {resume}",
+        handle = sym handle,
+        resume = sym resume,
+    )
+}
+
+/// Goes back to the code that the `Frame` on the stack describes.
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn resume() {
+    naked_asm!(
         "pop r15",
         "pop r14",
         "pop r13",
@@ -149,7 +191,6 @@ unsafe extern "sysv64" fn common_entry() {
         "pop rax",
         "add rsp, 16", // drop the vector and the error code
         "iretq",
-        handle = sym handle,
     )
 }
 
@@ -227,6 +268,34 @@ unsafe extern "sysv64" fn attempt_failed() {
     naked_asm!("xor eax, eax", "ret")
 }
 
+fn page_fault_address() -> u64 {
+    let address: u64;
+    // SAFETY: reading CR2 has no side effects.
+    unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
+    address
+}
+
+/// These use a stack of their own, and mean that something is badly wrong with
+/// the kernel or the device, whatever was running.
+fn is_critical(vector: usize) -> bool {
+    matches!(vector, NON_MASKABLE | DOUBLE_FAULT | MACHINE_CHECK)
+}
+
+/// Says what a program did wrong. The kernel goes on without it.
+fn describe_crash(frame: &Frame, vector: usize) {
+    // Interrupts are still off, so this is about the same page fault.
+    let address = page_fault_address();
+    println!(
+        "{} crashed at {:#x}: {}",
+        task::current_name(),
+        frame.rip,
+        NAMES[vector]
+    );
+    if vector == PAGE_FAULT {
+        describe_page_fault(frame, address);
+    }
+}
+
 fn describe_page_fault(frame: &Frame, address: u64) {
     let attempt = match frame.error {
         e if e & 1 << 4 != 0 => "running code",
@@ -243,6 +312,23 @@ fn describe_page_fault(frame: &Frame, address: u64) {
 
 extern "sysv64" fn handle(frame: &mut Frame) {
     let vector = frame.vector as usize;
+    if frame.is_from_program() && !is_critical(vector) {
+        match vector {
+            context::SYSTEM_CALL => syscall::handle(frame),
+            0..32 => {
+                describe_crash(frame, vector);
+                task::finish(Ending::Crashed);
+            }
+            _ => {
+                interrupts::handle(vector);
+                task::give_way();
+            }
+        }
+        if task::is_stopping() {
+            task::finish(Ending::Stopped);
+        }
+        return;
+    }
     if vector >= ENTRIES.len() {
         interrupts::handle(vector);
         return;
@@ -257,10 +343,7 @@ extern "sysv64" fn handle(frame: &mut Frame) {
     }
     crate::log::start_panic();
     println!("\nCPU exception {vector}: {}", NAMES[vector]);
-    // The address of the last page fault.
-    let address: u64;
-    // SAFETY: reading CR2 has no side effects.
-    unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
+    let address = page_fault_address();
     if vector == PAGE_FAULT {
         describe_page_fault(frame, address);
     }
@@ -322,11 +405,14 @@ pub unsafe fn prepare() {
     };
     for (vector, gate) in table.iter_mut().enumerate() {
         let address = entries(vector) as usize as u64;
-        let critical = matches!(vector, NON_MASKABLE | DOUBLE_FAULT | MACHINE_CHECK);
         *gate = Gate {
             offset_low: address as u16,
             segment: KERNEL_CODE,
-            stack: if critical { CRITICAL_STACK } else { 0 },
+            stack: if is_critical(vector) {
+                CRITICAL_STACK
+            } else {
+                0
+            },
             flags: 0x8E, // present, interrupt gate
             offset_middle: (address >> 16) as u16,
             offset_high: (address >> 32) as u32,

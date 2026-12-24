@@ -50,6 +50,14 @@ pub fn write(args: fmt::Arguments) {
     }
 }
 
+pub fn clear_screen() {
+    if let Some(mut screen) = SCREEN.try_lock()
+        && let Some(console) = screen.as_mut()
+    {
+        console.clear();
+    }
+}
+
 /// Shows or hides a mark where the next character goes.
 pub fn show_cursor(visible: bool) {
     if let Some(mut screen) = SCREEN.try_lock()

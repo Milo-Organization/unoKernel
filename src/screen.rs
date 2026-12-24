@@ -189,6 +189,14 @@ impl Console {
         }
     }
 
+    /// Removes everything and starts at the top again.
+    pub fn clear(&mut self) {
+        self.canvas.clear();
+        self.cells = [[b' '; MAX_COLUMNS]; MAX_ROWS];
+        (self.column, self.row, self.cursor) = (0, 0, None);
+        crate::cpu::flush_writes();
+    }
+
     /// Shows or hides a line below the place of the next character.
     pub fn show_cursor(&mut self, visible: bool) {
         if visible == self.cursor.is_some() || self.canvas.columns == 0 || self.canvas.rows == 0 {
@@ -404,6 +412,11 @@ pub fn self_test(memory: &mut [u32; 1024]) {
             assert_eq!(cursor.read_volatile(), foreground, "{format:?} cursor");
             let _ = fmt::Write::write_str(&mut console, "x");
             check([b"abx", b"   "]);
+            console.show_cursor(true);
+            console.clear();
+            check([b"   ", b"   "]);
+            let _ = fmt::Write::write_str(&mut console, "a");
+            check([b"a  ", b"   "]);
             let _ = fmt::Write::write_str(&mut PanicScreen::new(framebuffer), "R2D2\nlost");
             check([b"R2D", b"2  "]);
         }

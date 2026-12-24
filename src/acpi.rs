@@ -25,6 +25,8 @@ pub struct Line {
 pub struct Hardware {
     pub io_apics: [Option<IoApic>; 8],
     pub keyboard: Line,
+    /// How many processors there are, counting every thread.
+    pub processors: usize,
     /// I/O port of a clock that always runs at the same speed.
     pub pm_timer: Option<u16>,
 }
@@ -92,7 +94,7 @@ pub unsafe fn read_hardware(root: u64) -> Result<Hardware, &'static str> {
 
     let interrupts = find(b"APIC").ok_or("ACPI does not list interrupt controllers")?;
     // SAFETY: as above.
-    let (io_apics, keyboard) = parse_interrupts(unsafe { Table::at(interrupts)? });
+    let (io_apics, keyboard, processors) = parse_interrupts(unsafe { Table::at(interrupts)? });
     let pm_timer = find(b"FACP")
         // SAFETY: as above.
         .and_then(|address| unsafe { Table::at(address) }.ok())
@@ -100,14 +102,17 @@ pub unsafe fn read_hardware(root: u64) -> Result<Hardware, &'static str> {
     Ok(Hardware {
         io_apics,
         keyboard,
+        processors,
         pm_timer,
     })
 }
 
-/// Reads the list of interrupt controllers, and how the keyboard is wired.
-fn parse_interrupts(table: Table) -> ([Option<IoApic>; 8], Line) {
+/// Reads the list of interrupt controllers, how the keyboard is wired, and the
+/// number of processors.
+fn parse_interrupts(table: Table) -> ([Option<IoApic>; 8], Line, usize) {
     let mut io_apics = [None; 8];
     let mut found = 0;
+    let mut processors = 0;
     // The old wiring, unless the table says otherwise.
     let mut keyboard = Line {
         number: KEYBOARD_IRQ.into(),
@@ -121,6 +126,9 @@ fn parse_interrupts(table: Table) -> ([Option<IoApic>; 8], Line) {
             break;
         }
         match kind {
+            // A processor has one of these, which says whether it works.
+            0 if table.get::<u32>(offset + 4).is_some_and(|f| f & 1 != 0) => processors += 1,
+            9 if table.get::<u32>(offset + 8).is_some_and(|f| f & 1 != 0) => processors += 1,
             1 if found < io_apics.len() => {
                 if let (Some(address), Some(first_line)) =
                     (table.get::<u32>(offset + 4), table.get(offset + 8))
@@ -147,7 +155,7 @@ fn parse_interrupts(table: Table) -> ([Option<IoApic>; 8], Line) {
         }
         offset += u64::from(length);
     }
-    (io_apics, keyboard)
+    (io_apics, keyboard, processors)
 }
 
 fn parse_pm_timer(table: Table) -> Option<u16> {

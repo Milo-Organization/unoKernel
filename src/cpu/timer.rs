@@ -2,7 +2,7 @@
 
 use super::interrupts::{self, read_apic, write_apic};
 use super::port;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const TICKS_PER_SECOND: u64 = 100;
 
@@ -15,6 +15,12 @@ const PERIODIC: u32 = 1 << 17;
 const DIVIDE_BY_16: u32 = 0b0011;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Without a timer nothing can take turns on the CPU, or give up on a device.
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
 
 /// Called by the interrupt handler.
 pub fn tick() {
@@ -76,21 +82,18 @@ pub unsafe fn init(pm_timer: Option<u16>) -> Result<(), &'static str> {
         );
         write_apic(interrupts::TIMER_START, period);
     }
+    RUNNING.store(true, Ordering::Relaxed);
     Ok(())
 }
 
 /// Checks that ticks arrive, and at the right speed.
 pub fn self_test(pm_timer: Option<u16>) {
     let port = pm_timer.expect("test machines have this timer");
-    // A busy host can hold up the virtual machine, so allow a few attempts.
-    let measured = [(); 5].map(|()| {
-        let before = TICKS.load(Ordering::Relaxed);
-        wait_pm_timer(port, PM_TIMER_SPEED as u32 / 4).expect("the timer runs");
-        TICKS.load(Ordering::Relaxed) - before
-    });
-    let expected = TICKS_PER_SECOND / 4;
+    let before = TICKS.load(Ordering::Relaxed);
+    wait_pm_timer(port, PM_TIMER_SPEED as u32).expect("the timer runs");
+    let ticks = TICKS.load(Ordering::Relaxed) - before;
     assert!(
-        measured.iter().any(|&ticks| ticks.abs_diff(expected) <= 2),
-        "expected {expected} ticks each time, but got {measured:?}"
+        ticks.abs_diff(TICKS_PER_SECOND) <= 2,
+        "expected {TICKS_PER_SECOND} ticks in a second, but got {ticks}"
     );
 }

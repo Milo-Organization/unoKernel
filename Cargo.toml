@@ -14,6 +14,8 @@ self-test = []
 fault-test = ["self-test"]
 # Use up the stack on purpose, to check that it is caught.
 stack-test = ["self-test"]
+# Turn the virtual machine off with the command for it.
+poweroff-test = ["self-test"]
 
 [profile.dev]
 panic = "abort"

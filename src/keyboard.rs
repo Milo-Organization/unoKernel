@@ -1,9 +1,10 @@
-//! The PS/2 keyboard, which laptops still have on the inside. The interrupt
-//! handler only stores the codes it gets. Turning them into keys happens later,
-//! outside of the handler.
+//! Keys from every keyboard, and the driver for the PS/2 one, which laptops
+//! still have on the inside. Its interrupt handler only stores the codes it gets.
+//! Turning them into keys happens later, outside of the handler.
 
-use crate::cpu::port;
+use crate::cpu::{port, timer};
 use crate::sync::SpinLock;
+use crate::{log, task};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 const DATA: u16 = 0x60;
@@ -21,12 +22,26 @@ pub enum Key {
     Character(char),
     Enter,
     Backspace,
+    /// Control and C, which stops a program.
+    Stop,
+}
+
+impl Key {
+    /// What programs get for it.
+    pub fn character(self) -> char {
+        match self {
+            Self::Character(character) => character,
+            Self::Enter => '\n',
+            Self::Backspace => '\u{8}',
+            Self::Stop => '\u{3}',
+        }
+    }
 }
 
 const QUEUE_SIZE: usize = 128;
 
-/// Codes on their way from the interrupt handler to `next_key`. Only the
-/// handler moves `END`, and only `next_key` moves `START`, so no lock is needed.
+/// Codes on their way from the interrupt handler to `poll`. Only the handler
+/// moves `END`, and only `poll` moves `START`, so no lock is needed.
 static QUEUE: [AtomicU8; QUEUE_SIZE] = [const { AtomicU8::new(0) }; QUEUE_SIZE];
 static START: AtomicUsize = AtomicUsize::new(0);
 static END: AtomicUsize = AtomicUsize::new(0);
@@ -51,25 +66,100 @@ pub fn on_interrupt() {
     if status & FROM_MOUSE == 0 && !is_full {
         QUEUE[end % QUEUE_SIZE].store(code, Ordering::Relaxed);
         END.store(end + 1, Ordering::Release);
+        task::notify();
     }
 }
 
-pub fn has_input() -> bool {
+/// Are there codes for `poll`?
+pub fn has_codes() -> bool {
     START.load(Ordering::Relaxed) != END.load(Ordering::Acquire)
 }
 
-/// The next key that was pressed, if there is one.
-pub fn next_key() -> Option<Key> {
-    let mut decoder = DECODER.lock();
-    while has_input() {
+/// Handles the codes that came in from the PS/2 keyboard.
+pub fn poll() {
+    while has_codes() {
         let start = START.load(Ordering::Relaxed);
         let code = QUEUE[start % QUEUE_SIZE].load(Ordering::Relaxed);
         START.store(start + 1, Ordering::Release);
-        if let Some(key) = decoder.decode(code) {
-            return Some(key);
+        handle_code(code);
+    }
+}
+
+/// The task that turns codes into keys. It also notices the keys that stop a
+/// program, which has to work when nothing asks for a key.
+pub extern "sysv64" fn run() -> ! {
+    loop {
+        poll();
+        task::wait_for(None, has_codes);
+    }
+}
+
+/// Handles a code, from any keyboard.
+pub fn handle_code(code: u8) {
+    match DECODER.lock().decode(code) {
+        Some(Key::Stop) => task::stop_focused(),
+        Some(key) => {
+            KEYS.lock().push(key);
+            task::notify();
+        }
+        None => {}
+    }
+}
+
+/// Keys that nobody has asked for yet.
+struct KeyQueue {
+    keys: [Key; QUEUE_SIZE],
+    start: usize,
+    length: usize,
+}
+
+static KEYS: SpinLock<KeyQueue> = SpinLock::new(KeyQueue {
+    keys: [Key::Enter; QUEUE_SIZE],
+    start: 0,
+    length: 0,
+});
+
+impl KeyQueue {
+    /// Ignores the key if there are too many, like a PC that beeps.
+    fn push(&mut self, key: Key) {
+        if self.length < QUEUE_SIZE {
+            self.keys[(self.start + self.length) % QUEUE_SIZE] = key;
+            self.length += 1;
         }
     }
-    None
+
+    fn pop(&mut self) -> Option<Key> {
+        self.length = self.length.checked_sub(1)?;
+        let key = self.keys[self.start];
+        self.start = (self.start + 1) % QUEUE_SIZE;
+        Some(key)
+    }
+}
+
+/// Waits for a key, and shows where it will go. Only the task that has the
+/// keyboard gets any. Returns nothing at the time `until`, or when the task
+/// should stop.
+pub fn read_key(until: Option<u64>) -> Option<Key> {
+    /// The mark is there for half of the time.
+    const BLINK: u64 = 500;
+    loop {
+        let now = timer::milliseconds();
+        if task::has_focus() {
+            log::show_cursor((now / BLINK).is_multiple_of(2));
+        }
+        let next_change = (now / BLINK + 1) * BLINK;
+        let mut key = None;
+        task::wait_for(Some(until.unwrap_or(u64::MAX).min(next_change)), || {
+            if task::has_focus() {
+                key = KEYS.lock().pop();
+            }
+            key.is_some()
+        });
+        let is_late = until.is_some_and(|until| timer::milliseconds() >= until);
+        if key.is_some() || is_late || task::is_stopping() {
+            return key;
+        }
+    }
 }
 
 /// Waits until the state has the given bits. Gives up after roughly a tenth of a
@@ -221,6 +311,7 @@ impl Decoder {
                 }
                 self.caps_lock_held = pressed;
             }
+            (false, 0x2E) if pressed && self.control => return Some(Key::Stop),
             _ if pressed && !self.control && !self.alt => return self.key(extended, code),
             _ => {}
         }
@@ -285,6 +376,10 @@ pub fn self_test() {
     // Pause must not leave Control pressed.
     types(&[0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5, 0x1E], "a");
     types(&[0x32, 0x2C, 0x35, 0x28, 0x29, 0x2B, 0x7F], "mz/'`\\");
+    let mut decoder = Decoder::new();
+    assert_eq!(decoder.decode(0x1D), None);
+    assert_eq!(decoder.decode(0x2E), Some(Key::Stop));
+    let next_key = || KEYS.lock().pop();
 
     // More than the queue holds, to see it wrap around.
     for round in 0..50 {
@@ -296,6 +391,7 @@ pub fn self_test() {
             }
             wait_for(HAS_DATA, 0).expect("the interrupt handler takes the code");
         }
+        poll();
         for expected in ['H', 'i'] {
             assert_eq!(next_key(), Some(Key::Character(expected)), "round {round}");
         }

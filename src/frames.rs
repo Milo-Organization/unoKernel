@@ -6,7 +6,7 @@
 //! out. Memory is identity mapped, so the bitmaps sit in usable memory
 //! themselves.
 
-use crate::uefi::{MemoryKind, MemoryRegion};
+use crate::uefi::{Firmware, MemoryKind, MemoryRegion};
 use core::ops::Range;
 use core::{ptr, slice};
 
@@ -28,6 +28,13 @@ pub struct Frame(u64);
 impl Frame {
     pub fn address(&self) -> u64 {
         self.0
+    }
+
+    /// # Safety
+    /// This must be the address of a frame that was allocated and is not free,
+    /// and nobody else may hold that frame.
+    pub unsafe fn from_address(address: u64) -> Self {
+        Self(address)
     }
 }
 
@@ -369,6 +376,7 @@ fn region(first_frame: u64, pages: u64, kind: MemoryKind) -> MemoryRegion {
         start: first_frame * FRAME_SIZE,
         pages,
         kind,
+        used_by: Firmware::Nothing,
     }
 }
 
