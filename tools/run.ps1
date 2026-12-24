@@ -153,6 +153,7 @@ try {
         $t.Folder = Build-Kernel "$($t.Name)-$PID" $t.Name
         Copy-Item -LiteralPath $emptyDisk (Join-Path $t.Folder 'nvme.img')
         Copy-Item -LiteralPath $emptyDisk (Join-Path $t.Folder 'sata.img')
+        Copy-Item -LiteralPath $emptyDisk (Join-Path $t.Folder 'sd.img')
         Copy-Item -LiteralPath $emptyDisk (Join-Path $t.Folder 'usb.img')
         [IO.File]::WriteAllText((Join-Path $t.Folder 'esp/autostart.txt'), "# For the tests`r`nrun hello autostart`r`n")
     }
@@ -173,6 +174,7 @@ try {
             '-audiodev', 'wav,id=sound,path=sound.wav', '-device', 'intel-hda',
             '-device', 'hda-output,audiodev=sound',
             '-drive', 'if=none,id=nvme,format=raw,cache=unsafe,file=nvme.img', '-device', 'nvme,serial=uno,drive=nvme',
+            '-drive', 'if=none,id=sd,format=raw,cache=unsafe,file=sd.img', '-device', 'sdhci-pci', '-device', 'sd-card,drive=sd',
             '-drive', 'format=raw,cache=unsafe,file=sata.img',
             '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04')
     }

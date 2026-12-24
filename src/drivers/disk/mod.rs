@@ -5,6 +5,7 @@
 
 mod nvme;
 mod sata;
+mod sd;
 mod usb;
 
 use crate::abi::{BLOCK_SIZE, Error};
@@ -51,6 +52,7 @@ trait Driver {
 enum Drive {
     Sata(sata::Drive),
     Nvme(nvme::Drive),
+    Sd(sd::Drive),
     Usb(usb::Drive),
 }
 
@@ -59,6 +61,7 @@ impl Drive {
         match self {
             Self::Sata(drive) => drive,
             Self::Nvme(drive) => drive,
+            Self::Sd(drive) => drive,
             Self::Usb(drive) => drive,
         }
     }
@@ -231,6 +234,7 @@ pub unsafe fn init() {
             match device.kind() {
                 sata::KIND => sata::find_disks(&device, &mut add),
                 nvme::KIND => add(nvme::open(&device)),
+                sd::KIND_PIO | sd::KIND_DMA => sd::find_disks(&device, &mut add),
                 _ => {}
             }
         }
@@ -451,7 +455,7 @@ pub fn self_test() {
             tested += 1;
         }
     }
-    assert_eq!(tested, 3, "the tests need one disk of each kind");
+    assert_eq!(tested, 4, "the tests need one disk of each kind");
     test_damaged_table();
 }
 
