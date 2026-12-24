@@ -91,6 +91,11 @@ impl Device {
         (model as u16, (model >> 16) as u16)
     }
 
+    /// The revision of that model.
+    pub fn revision(&self) -> u8 {
+        self.read(CLASS) as u8
+    }
+
     /// Turns the device on, and maps one of its ranges of registers.
     ///
     /// # Safety
@@ -251,12 +256,12 @@ impl SharedPage {
     /// `long_addresses` says whether the device can use memory above 4 GiB.
     pub fn new(long_addresses: bool) -> Result<Self, &'static str> {
         let mut frames = FRAMES.lock();
-        let frame = frames.allocate().ok_or("there is not enough memory")?;
-        if !long_addresses && frame.address() > u64::from(u32::MAX) {
-            frames.free(frame);
-            return Err("there is no memory that it can use");
-        }
-        let page = Self(frame);
+        let frame = if long_addresses {
+            frames.allocate()
+        } else {
+            frames.allocate_low()
+        };
+        let page = Self(frame.ok_or("there is not enough memory that it can use")?);
         page.clear();
         Ok(page)
     }
@@ -293,6 +298,25 @@ impl SharedPage {
     pub fn write<T: Copy>(&self, offset: usize, value: T) {
         // SAFETY: as above.
         unsafe { self.at::<T>(offset).write_volatile(value) };
+    }
+
+    /// Reads from the middle of the page, where only the kernel uses it.
+    pub fn read_bytes(&self, offset: usize, buffer: &mut [u8]) {
+        assert!(offset + buffer.len() <= FRAME_SIZE as usize);
+        // SAFETY: this is inside of the page, which is not part of the buffer.
+        unsafe {
+            let from = (self.address() as *const u8).add(offset);
+            ptr::copy_nonoverlapping(from, buffer.as_mut_ptr(), buffer.len());
+        }
+    }
+
+    pub fn write_bytes(&self, offset: usize, data: &[u8]) {
+        assert!(offset + data.len() <= FRAME_SIZE as usize);
+        // SAFETY: as above.
+        unsafe {
+            let to = (self.address() as *mut u8).add(offset);
+            ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+        }
     }
 
     pub fn copy_to(&self, buffer: &mut [u8]) {

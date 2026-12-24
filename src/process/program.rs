@@ -20,7 +20,7 @@ pub const RESERVED_FRAMES: u64 = 1024;
 // Where the parts of a program are. Nothing is mapped between them.
 const IMAGE: u64 = PROGRAMS.start;
 const IMAGE_END: u64 = IMAGE + MAX_IMAGE;
-const MEMORY: u64 = IMAGE + (1 << 32);
+pub const MEMORY: u64 = IMAGE + (1 << 32);
 pub const MEMORY_END: u64 = STACK_END - (1 << 32);
 const STACK_END: u64 = PROGRAMS.end - (1 << 32);
 const STACK_SIZE: u64 = 256 * 1024;
@@ -272,7 +272,7 @@ fn relocate(
 /// Runs the test program, which checks from the outside what it is allowed to do.
 pub fn self_test() {
     use crate::abi::Ending;
-    use crate::cpu::timer;
+    use crate::cpu::{processors, timer};
 
     let run = |argument: &str| {
         let id = start("test", argument, Some(task::current_id())).expect("it can start");
@@ -310,6 +310,16 @@ pub fn self_test() {
     let before = timer::milliseconds();
     task::sleep(100);
     assert!(timer::milliseconds() < before + 300);
+    // This task needs a processor too, and leaves the others to them. Tasks of
+    // the kernel can take their place for a moment.
+    let expected = ids.len().min(processors::count() - 1);
+    let count_running = || {
+        let tasks = task::describe_all().into_iter().flatten();
+        tasks
+            .filter(|task| task.is_program && task.processor.is_some())
+            .count()
+    };
+    assert!(task::poll_for(500, || count_running() >= expected));
     for id in ids {
         assert_eq!(task::stop(id, me), Ok(()));
         assert_eq!(task::wait_for_program(id), Ok(Ending::Stopped));

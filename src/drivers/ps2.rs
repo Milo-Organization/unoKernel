@@ -322,7 +322,9 @@ pub fn self_test() {
             send(CONTROL, command).expect("the controller answers");
             send(DATA, byte).expect("the controller answers");
         }
-        wait_for(HAS_DATA, 0).expect("the interrupt handler takes the byte");
+        // The handler can run on another processor, which may be asleep.
+        let is_taken = timer::wait_until(1_000_000, || status() & HAS_DATA == 0);
+        assert!(is_taken, "the interrupt handler takes the byte");
     };
 
     // More than the queue holds, to see it wrap around.

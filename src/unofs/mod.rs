@@ -125,6 +125,7 @@ fn append(path: &str, data: &[u8]) -> Result<(), Error> {
 pub fn self_test() {
     path::self_test();
     layout::self_test();
+    blocks::self_test();
     // The tests for the disk have left it empty.
     lock().forget();
     assert_eq!(state(), State::Ready);

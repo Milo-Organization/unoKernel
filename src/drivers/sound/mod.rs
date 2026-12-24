@@ -287,5 +287,6 @@ pub fn self_test() {
     assert!(!is_quiet());
     assert!(task::poll_for(5000, is_quiet));
     let duration = crate::cpu::timer::milliseconds() - start;
-    assert!((900..1300).contains(&duration), "{duration}");
+    // The clock of the sound card is not quite the same.
+    assert!((880..1300).contains(&duration), "{duration}");
 }

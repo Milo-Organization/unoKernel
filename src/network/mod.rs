@@ -1,21 +1,29 @@
-//! Networks: gets an address, finds other devices, and sends and answers pings.
+//! Networks: gets an address, finds other devices, and exchanges packets with
+//! them, for the kernel itself and for programs.
 //!
 //! A task of its own takes packets from the card a hundred times per second.
 //! Whoever waits for an answer does so as well, to notice it sooner.
 
+mod buffer;
 mod dhcp;
 mod dns;
 mod packet;
+pub mod sockets;
+mod tcp;
+// There is no driver for a card yet, only a simulated one in the tests.
+#[cfg(feature = "self-test")]
+mod wifi;
 
 use crate::abi::Error;
-use crate::cpu::timer;
+use crate::cpu::{self, timer};
 use crate::drivers::network::{Cards, FRAME_CAPACITY, HardwareAddress};
 use crate::println;
 use crate::process::task;
 use crate::util::sync::{SpinGuard, SpinLock};
 use core::net::Ipv4Addr;
 use dhcp::{Answer, Lease};
-use packet::{ARP, EVERYONE, ICMP, IPV4, Packet, Received, UDP, address_at, checksum, u16_at};
+use packet::{ARP, EVERYONE, ICMP, IPV4, Packet, Received, TCP, UDP, address_at, checksum, u16_at};
+use sockets::Sockets;
 
 /// The addresses that we use, and who else to ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +31,7 @@ struct Config {
     address: Ipv4Addr,
     mask: Ipv4Addr,
     router: Option<Ipv4Addr>,
-    name_server: Option<Ipv4Addr>,
+    name_servers: [Option<Ipv4Addr>; 2],
 }
 
 /// How far we are with getting an address from the network.
@@ -76,11 +84,13 @@ struct Lookup {
     server: Ipv4Addr,
     port: u16,
     question: dns::Question,
-    answer: Option<Result<Ipv4Addr, Error>>,
+    answer: Option<Result<dns::Answer, Error>>,
 }
 
 const MAX_NEIGHBORS: usize = 16;
 const MAX_WAITERS: usize = 8;
+/// How many packets this device can have on the way to itself.
+const MAX_OWN: usize = 32;
 /// Our pings have this number, and answers to other people's do not.
 const ECHO_ID: u16 = 0x756E;
 
@@ -98,6 +108,12 @@ struct Network {
     waiting: Option<Waiting>,
     echoes: [Option<Echo>; MAX_WAITERS],
     lookups: [Option<Lookup>; MAX_WAITERS],
+    known_names: dns::Cache,
+    sockets: Sockets,
+    /// Packets from this device to itself, which start at `first_own`.
+    own_packets: [Packet; MAX_OWN],
+    first_own: usize,
+    own_count: usize,
     last_number: u16,
     /// For tests. Nothing gets sent through other cards.
     only_card: Option<HardwareAddress>,
@@ -115,6 +131,11 @@ static NETWORK: SpinLock<Network> = SpinLock::new(Network {
     waiting: None,
     echoes: [None; MAX_WAITERS],
     lookups: [const { None }; MAX_WAITERS],
+    known_names: dns::Cache::EMPTY,
+    sockets: Sockets::NONE,
+    own_packets: [const { Packet::EMPTY }; MAX_OWN],
+    first_own: 0,
+    own_count: 0,
     last_number: 0,
     only_card: None,
 });
@@ -157,6 +178,24 @@ fn is_on_link(config: &Config, address: Ipv4Addr) -> bool {
 impl Network {
     /// Takes packets from the card, and does what is due.
     fn update(&mut self) {
+        self.update_card();
+        self.handle_own_packets();
+        self.update_sockets();
+        // What a device sends to itself arrives at once.
+        self.handle_own_packets();
+    }
+
+    fn handle_own_packets(&mut self) {
+        for _ in 0..self.own_count {
+            let packet = core::mem::replace(&mut self.own_packets[self.first_own], Packet::EMPTY);
+            self.first_own = (self.first_own + 1) % MAX_OWN;
+            self.own_count -= 1;
+            let _ = packet::parse_ip(&packet.as_slice()[14..])
+                .and_then(|packet| self.handle_ip(EVERYONE, &packet));
+        }
+    }
+
+    fn update_card(&mut self) {
         self.cards.update();
         let only = self.only_card;
         let is_wanted = |address| only.is_none_or(|only| only == address);
@@ -210,11 +249,13 @@ impl Network {
         self.search_number = self.random();
     }
 
-    /// Different for every device, and every time. It is not a secret.
+    /// Different for every device, and every time. Only some processors can make
+    /// it hard to guess.
     fn random(&self) -> u32 {
         let [a, b, c, d, e, f] = self.card.unwrap_or_default();
         let device = u64::from_le_bytes([c, d, e, f, a, b, 0, 0]);
         let mixed = (device ^ timer::microseconds() << 20).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mixed = mixed ^ cpu::random_number().unwrap_or(0);
         (mixed ^ mixed >> 32) as u32
     }
 
@@ -234,6 +275,15 @@ impl Network {
 
     /// Sends an IPv4 packet, as soon as it is clear where to.
     fn send_ip(&mut self, to: Ipv4Addr, mut packet: Packet) -> Result<(), Error> {
+        if to.is_loopback() || Some(to) == self.config.map(|config| config.address) {
+            // If there is no room, it is lost, like on any other network.
+            if self.own_count < MAX_OWN {
+                let place = (self.first_own + self.own_count) % MAX_OWN;
+                self.own_packets[place] = packet;
+                self.own_count += 1;
+            }
+            return Ok(());
+        }
         let config = self.config.ok_or(Error::NoNetwork)?;
         let broadcast = config.address | !config.mask;
         if to.is_broadcast() || to == broadcast {
@@ -360,7 +410,7 @@ impl Network {
                 address,
                 mask: Ipv4Addr::new(255, 255, 0, 0),
                 router: None,
-                name_server: None,
+                name_servers: [None; 2],
             });
             return;
         }
@@ -371,6 +421,10 @@ impl Network {
 
     fn set_config(&mut self, config: Config) {
         if self.config != Some(config) {
+            if let Some(old) = self.config.filter(|old| old.address != config.address) {
+                self.sockets.leave_address(old.address);
+            }
+            self.known_names = dns::Cache::EMPTY;
             self.config = Some(config);
             self.neighbors = [None; MAX_NEIGHBORS];
             self.waiting = None;
@@ -391,14 +445,23 @@ impl Network {
             ARP => self.handle_arp(content),
             IPV4 => {
                 let packet = packet::parse_ip(content)?;
-                match packet.protocol {
-                    UDP => self.handle_udp(&packet),
-                    ICMP if Some(packet.to) == self.config.map(|config| config.address) => {
-                        self.handle_icmp(from, &packet)
-                    }
-                    _ => None,
+                // These addresses never leave a device.
+                if packet.from.is_loopback() || packet.to.is_loopback() {
+                    return None;
                 }
+                self.handle_ip(from, &packet)
             }
+            _ => None,
+        }
+    }
+
+    fn handle_ip(&mut self, sender: HardwareAddress, packet: &Received) -> Option<()> {
+        let own = self.config.map(|config| config.address);
+        let is_ours = packet.to.is_loopback() || Some(packet.to) == own;
+        match packet.protocol {
+            UDP => self.handle_udp(packet),
+            TCP if is_ours => self.handle_tcp(packet),
+            ICMP if is_ours => self.handle_icmp(sender, packet),
             _ => None,
         }
     }
@@ -498,11 +561,17 @@ impl Network {
             self.handle_lease(answer);
         } else if from == dns::PORT {
             let mut lookups = self.lookups.iter_mut().flatten();
-            let lookup = lookups.find(|l| l.port == to && l.server == packet.from)?;
-            if let Some(answer) = dns::parse(content, lookup.question.as_slice()) {
-                lookup.answer.get_or_insert(answer);
-                task::notify();
+            let lookup = lookups.find(|l| l.port == to && l.server == packet.from);
+            if let Some(lookup) = lookup {
+                if let Some(answer) = dns::parse(content, lookup.question.as_slice()) {
+                    lookup.answer.get_or_insert(answer);
+                    task::notify();
+                }
+                return Some(());
             }
+            self.deliver_message(packet, (from, to), content);
+        } else {
+            self.deliver_message(packet, (from, to), content);
         }
         Some(())
     }
@@ -525,7 +594,7 @@ impl Network {
                     address: lease.address,
                     mask: lease.mask,
                     router: lease.router,
-                    name_server: lease.name_server,
+                    name_servers: lease.name_servers,
                 });
             }
             (Answer::Refused, Search::Accepting(..) | Search::Done(..)) => {
@@ -635,15 +704,56 @@ pub fn ping(to: Ipv4Addr, timeout: u64) -> Result<u64, Error> {
 
 /// Finds the address of a name. Addresses written as text work as well.
 pub fn look_up(name: &str) -> Result<Ipv4Addr, Error> {
-    const TRIES: u32 = 3;
+    const TRIES: usize = 4;
 
     if let Ok(address) = name.parse() {
         return Ok(address);
     }
     let mut question = dns::Question::new(name).ok_or(Error::BadArgument)?;
+    if name.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        return Ok(Ipv4Addr::LOCALHOST);
+    }
     let config = wait_for_config(timer::milliseconds() + 5000)?;
-    let server = config.name_server.ok_or(Error::NoNetwork)?;
-    let (place, port) = {
+    let now = timer::milliseconds();
+    if let Some(address) = lock().known_names.find(&question, now) {
+        return Ok(address);
+    }
+    if config.name_servers == [None; 2] {
+        return Err(Error::NoNetwork);
+    }
+    let mut result = Err(Error::TimedOut);
+    // If the first server does not answer, the second one may know more.
+    let servers = config.name_servers.into_iter().flatten();
+    for server in servers.cycle().take(TRIES) {
+        let answer;
+        (answer, question) = ask_server(question, server, config.address)?;
+        match answer {
+            Ok(answer) => {
+                let now = timer::milliseconds();
+                lock().known_names.add(question, answer, now);
+                return Ok(answer.address);
+            }
+            // Nobody else knows more about this either.
+            Err(Error::NotFound | Error::Stopping | Error::NoNetwork) => {
+                return answer.map(|answer| answer.address);
+            }
+            Err(error) => result = Err(error),
+        }
+    }
+    result
+}
+
+type Asked = (Result<dns::Answer, Error>, dns::Question);
+
+/// Asks one server once, and gives the question back.
+fn ask_server(
+    mut question: dns::Question,
+    server: Ipv4Addr,
+    own: Ipv4Addr,
+) -> Result<Asked, Error> {
+    const PATIENCE: u64 = 1500;
+
+    let place = {
         let mut network = lock();
         // Guessing both of these is what someone would have to do to lie to us.
         let random = network.random();
@@ -651,44 +761,29 @@ pub fn look_up(name: &str) -> Result<Ipv4Addr, Error> {
         let port = 0xC000 | (random >> 16) as u16;
         let place = network.lookups.iter().position(Option::is_none);
         let place = place.ok_or(Error::TooManyTasks)?;
+        let from = (network.card.unwrap_or_default(), own);
+        let packet = Packet::udp(from, server, (port, dns::PORT), question.as_slice());
         network.lookups[place] = Some(Lookup {
             server,
             port,
             question,
             answer: None,
         });
-        (place, port)
+        if let Err(error) = network.send_ip(server, packet) {
+            network.lookups[place] = None;
+            return Err(error);
+        }
+        place
     };
-    let mut result = Err(Error::TimedOut);
-    for _ in 0..TRIES {
-        {
-            let mut network = lock();
-            let from = (network.card.unwrap_or_default(), config.address);
-            let Some(lookup) = &network.lookups[place] else {
-                break;
-            };
-            let question = lookup.question.as_slice();
-            let packet = Packet::udp(from, server, (port, dns::PORT), question);
-            if let Err(error) = network.send_ip(server, packet) {
-                result = Err(error);
-                break;
-            }
-        }
-        let until = timer::milliseconds() + 2000;
-        let is_done = wait_until(until, |network| {
-            let lookup = network.lookups[place].as_ref();
-            if let Some(answer) = lookup.and_then(|lookup| lookup.answer) {
-                result = answer;
-                return true;
-            }
-            false
-        });
-        if is_done || task::is_stopping() {
-            break;
-        }
-    }
-    lock().lookups[place] = None;
-    result
+    let mut answer = None;
+    wait_until(timer::milliseconds() + PATIENCE, |network| {
+        let lookup = network.lookups[place].as_ref();
+        answer = lookup.and_then(|lookup| lookup.answer);
+        answer.is_some()
+    });
+    let lookup = lock().lookups[place].take();
+    let lookup = lookup.expect("nobody else takes it");
+    Ok((answer.unwrap_or_else(|| Err(why_not())), lookup.question))
 }
 
 /// The address of this device.
@@ -734,7 +829,7 @@ pub fn print_all() {
     if let Some(router) = config.router {
         println!("  router       {router}");
     }
-    if let Some(name_server) = config.name_server {
+    for name_server in config.name_servers.iter().flatten() {
         println!("  name server  {name_server}");
     }
 }
@@ -743,6 +838,10 @@ pub fn self_test() {
     packet::self_test();
     dhcp::self_test();
     dns::self_test();
+    buffer::self_test();
+    tcp::self_test();
+    #[cfg(feature = "self-test")]
+    wifi::self_test();
 
     // The virtual machine has cards of all kinds, on networks of their own.
     // Each of them has a router that answers, but does not lead anywhere.

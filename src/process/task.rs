@@ -1,25 +1,30 @@
-//! Tasks: everything that takes turns on the CPU. Some belong to the kernel, and
-//! the others each run a program.
+//! Tasks: everything that takes turns on the processors. Some belong to the
+//! kernel, and the others each run a program.
 //!
 //! The timer can interrupt a program at any time to let another task run. The
 //! kernel itself is never interrupted like that. Its tasks go on until they wait
-//! for something, so a `SpinLock` has to be free again before that.
+//! for something, so a `SpinLock` has to be free again before that. Only one
+//! processor runs the kernel at a time, so everything here can rely on that.
 
 use crate::abi::{Ending, Error};
 use crate::cpu::context::{self, VectorRegisters};
 use crate::cpu::paging::{self, AddressSpace};
-use crate::cpu::{self, interrupts, timer};
+use crate::cpu::{self, interrupts, processors, timer};
 use crate::unofs::Path;
 use crate::util::sync::SpinLock;
 use crate::util::text::Text;
 use crate::{FRAMES, cpu::MAX_TASKS};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     /// Nothing uses this place.
     Free,
+    /// It could go on, but others are using the processors.
     Ready,
+    Running {
+        processor: usize,
+    },
     Waiting {
         /// The number of events when it began. A new one wakes the task.
         events: u64,
@@ -68,22 +73,23 @@ impl Task {
         folder: Path::TOP,
     };
 
-    fn can_run(&self) -> bool {
+    /// Could a processor go on with it at the time `now`?
+    fn can_run(&self, now: u64) -> bool {
         match self.state {
             State::Ready => true,
             State::Waiting { events, until } => {
                 self.stopping
-                    || EVENTS.load(Ordering::Relaxed) != events
-                    || until.is_some_and(|until| timer::milliseconds() >= until)
+                    || EVENTS.load(Ordering::SeqCst) != events
+                    || until.is_some_and(|until| now >= until)
             }
-            State::Free | State::Ended(_) => false,
+            State::Free | State::Running { .. } | State::Ended(_) => false,
         }
     }
 }
 
 static TASKS: SpinLock<[Task; MAX_TASKS]> = SpinLock::new([const { Task::FREE }; MAX_TASKS]);
-/// The place in `TASKS` of the one that is running.
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
+/// Stands for the place in `TASKS` when a processor has nothing to do.
+pub const NONE: usize = usize::MAX;
 static LAST_ID: AtomicU64 = AtomicU64::new(0);
 /// Grows whenever something happens that a task could be waiting for.
 static EVENTS: AtomicU64 = AtomicU64::new(0);
@@ -103,64 +109,138 @@ pub unsafe fn init() {
     let first = &mut tasks[0];
     first.id = new_id();
     first.name = Text::new("prompt".chars());
-    first.state = State::Ready;
+    first.state = State::Running { processor: 0 };
     FOCUS.store(first.id, Ordering::Relaxed);
-    // SAFETY: the caller promises that everything is ready for this.
-    unsafe { context::init() };
+    let processor = processors::this();
+    processor.task.store(0, Ordering::Relaxed);
+    // SAFETY: the caller promises that everything is ready for this. Nothing
+    // has used the stack yet.
+    unsafe {
+        context::init(processor);
+        let idle_stack = context::prepare_kernel_task(processors::idle_stack_top(0), idle);
+        processor.idle_stack.store(idle_stack, Ordering::Relaxed);
+    }
+}
+
+/// The place in `TASKS` of the task that this belongs to.
+fn current() -> usize {
+    processors::this().task.load(Ordering::Relaxed)
 }
 
 /// Lets waiting tasks check again whether they can go on. Interrupt handlers may
 /// call this.
 pub fn notify() {
-    EVENTS.fetch_add(1, Ordering::Release);
+    EVENTS.fetch_add(1, Ordering::SeqCst);
+    processors::wake_one();
 }
 
-/// Gives the CPU to the next task that can run, or lets it sleep until there is
-/// one. That can also be the task that calls this.
+/// The next task that can run, if there is one, and whether there are more. They
+/// take turns.
+fn find_next(current: usize) -> (Option<usize>, bool) {
+    let tasks = TASKS.lock();
+    let now = timer::milliseconds();
+    let first = if current == NONE { 0 } else { current + 1 };
+    let mut ready = (0..MAX_TASKS)
+        .map(|i| (first + i) % MAX_TASKS)
+        .filter(|&place| tasks[place].can_run(now));
+    (ready.next(), ready.next().is_some())
+}
+
+/// Goes on with the next task that can run, which can also be the one that calls
+/// this. If there is none, the processor sleeps until something happens.
 fn switch_away() {
     context::without_interrupts(|| {
-        let current = CURRENT.load(Ordering::Relaxed);
-        let next = loop {
-            let tasks = TASKS.lock();
-            let places = (1..=MAX_TASKS).map(|i| (current + i) % MAX_TASKS);
-            if let Some(next) = { places }.find(|&place| tasks[place].can_run()) {
-                break next;
-            }
-            drop(tasks);
-            // SAFETY: the kernel only runs tasks once interrupts work.
-            unsafe { interrupts::sleep() };
-        };
-
-        let mut tasks = TASKS.lock();
-        tasks[next].state = State::Ready;
-        if next == current {
-            return;
+        let current = current();
+        let (next, has_more) = find_next(current);
+        if has_more {
+            processors::wake_one();
         }
-        if tasks[current].program.is_some() {
-            tasks[current].vectors.save();
-        }
-        let root = match &tasks[next].program {
-            Some(program) => {
-                tasks[next].vectors.load();
-                program.space.root()
-            }
-            None => paging::kernel_root(),
-        };
-        let save = &raw mut tasks[current].stack_pointer;
-        let load = tasks[next].stack_pointer;
-        drop(tasks);
-        CURRENT.store(next, Ordering::Relaxed);
-        // SAFETY: the stack belongs to that task, and it was left behind by
-        // `switch` or made by `add`. Every address space has the kernel in it.
-        unsafe {
-            context::use_kernel_stack(cpu::task_stack_top(next));
-            context::switch(save, load, root);
+        if next == Some(current) {
+            set_running(current);
+            // Nothing else has to run here, but others may be waiting for the
+            // kernel.
+            processors::share_kernel();
+        } else {
+            switch_to(next);
         }
     });
 }
 
+fn set_running(place: usize) {
+    let processor = processors::index();
+    TASKS.lock()[place].state = State::Running { processor };
+}
+
+/// Leaves the running task, or `idle`. This returns when a processor goes on
+/// with that one, which can be a different processor.
+fn switch_to(next: Option<usize>) {
+    let processor = processors::this();
+    let current = current();
+    if let Some(next) = next {
+        set_running(next);
+    }
+    let mut tasks = TASKS.lock();
+    let save = match tasks.get_mut(current) {
+        Some(task) => {
+            if task.program.is_some() {
+                task.vectors.save();
+            }
+            &raw mut task.stack_pointer
+        }
+        None => processor.idle_stack.as_ptr(),
+    };
+    let (load, stack, root) = match next {
+        Some(next) => {
+            let task = &tasks[next];
+            let root = task.program.as_ref().map(|program| {
+                task.vectors.load();
+                program.space.root()
+            });
+            (task.stack_pointer, cpu::task_stack_top(next), root)
+        }
+        None => {
+            let stack = processors::idle_stack_top(processors::index());
+            (processor.idle_stack.load(Ordering::Relaxed), stack, None)
+        }
+    };
+    drop(tasks);
+    let place = next.unwrap_or(NONE);
+    processor.task.store(place, Ordering::Relaxed);
+    // SAFETY: the stack belongs to that task, and it was left behind by
+    // `switch` or made by `add`. Every address space has the kernel in it. Until
+    // this has left the old stack, no other processor can use that, because
+    // this one still has the kernel for itself.
+    unsafe {
+        context::use_kernel_stack(stack);
+        context::switch(save, load, root.unwrap_or_else(paging::kernel_root));
+    }
+}
+
+/// What every processor does while there is nothing else to do. The one that
+/// calls this has to run the kernel.
+pub extern "sysv64" fn idle() -> ! {
+    cpu::disable_interrupts();
+    loop {
+        processors::set_idle(true);
+        let (next, has_more) = find_next(NONE);
+        if next.is_some() {
+            processors::set_idle(false);
+            if has_more {
+                processors::wake_one();
+            }
+            switch_to(next);
+        } else {
+            processors::leave_kernel();
+            // SAFETY: tasks only run once interrupts work.
+            unsafe { interrupts::sleep() };
+            processors::enter_kernel();
+        }
+    }
+}
+
 /// Lets other tasks run, if any of them can.
 pub fn give_way() {
+    TASKS.lock()[current()].state = State::Ready;
     switch_away();
 }
 
@@ -171,14 +251,14 @@ pub fn give_way() {
 pub fn wait_for(until: Option<u64>, mut done: impl FnMut() -> bool) -> bool {
     loop {
         // Anything that happens after this ends the wait below at once.
-        let events = EVENTS.load(Ordering::Acquire);
+        let events = EVENTS.load(Ordering::SeqCst);
         if done() {
             return true;
         }
         if until.is_some_and(|until| timer::milliseconds() >= until) || is_stopping() {
             return false;
         }
-        TASKS.lock()[CURRENT.load(Ordering::Relaxed)].state = State::Waiting { events, until };
+        TASKS.lock()[current()].state = State::Waiting { events, until };
         switch_away();
     }
 }
@@ -207,7 +287,7 @@ pub fn poll_for(milliseconds: u64, mut done: impl FnMut() -> bool) -> bool {
 }
 
 fn with_current<R>(action: impl FnOnce(&mut Task) -> R) -> R {
-    action(&mut TASKS.lock()[CURRENT.load(Ordering::Relaxed)])
+    action(&mut TASKS.lock()[current()])
 }
 
 pub fn current_id() -> u64 {
@@ -248,7 +328,7 @@ fn add(
         return Err((Error::TooManyTasks, program));
     };
     let id = new_id();
-    let folder = tasks[CURRENT.load(Ordering::Relaxed)].folder;
+    let folder = tasks[current()].folder;
     tasks[place] = Task {
         id,
         name,
@@ -259,6 +339,8 @@ fn add(
         folder,
         ..Task::FREE
     };
+    drop(tasks);
+    processors::wake_one();
     Ok(id)
 }
 
@@ -290,6 +372,7 @@ pub fn add_program(name: Text, parent: Option<u64>, program: Program) -> Result<
 
 /// Ends the running program.
 pub fn finish(ending: Ending) -> ! {
+    crate::network::sockets::close_all(current_id());
     let program = with_current(|task| task.program.take()).expect("only programs end");
     paging::use_kernel_space();
     // SAFETY: nothing uses the address space any more.
@@ -297,7 +380,7 @@ pub fn finish(ending: Ending) -> ! {
 
     let mut tasks = TASKS.lock();
     let (id, parent) = {
-        let task = &tasks[CURRENT.load(Ordering::Relaxed)];
+        let task = &tasks[current()];
         (task.id, task.parent)
     };
     // Nobody will ask about the programs that this one started.
@@ -309,7 +392,7 @@ pub fn finish(ending: Ending) -> ! {
     }
     // The stack stays in use a little longer, but no other task can take this
     // place before the switch.
-    tasks[CURRENT.load(Ordering::Relaxed)].state = match parent {
+    tasks[current()].state = match parent {
         Some(_) => State::Ended(ending),
         None => State::Free,
     };
@@ -387,6 +470,8 @@ pub struct Description {
     pub name: Text,
     pub is_program: bool,
     pub state: &'static str,
+    /// Where it runs right now.
+    pub processor: Option<usize>,
 }
 
 pub fn describe_all() -> [Option<Description>; MAX_TASKS] {
@@ -399,9 +484,14 @@ pub fn describe_all() -> [Option<Description>; MAX_TASKS] {
             is_program: task.program.is_some(),
             state: match task.state {
                 State::Free => return None,
-                State::Ready => "running",
+                State::Ready => "ready",
+                State::Running { .. } => "running",
                 State::Waiting { .. } => "waiting",
                 State::Ended(_) => "ended",
+            },
+            processor: match task.state {
+                State::Running { processor } => Some(processor),
+                _ => None,
             },
         })
     })

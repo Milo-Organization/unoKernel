@@ -1,10 +1,11 @@
 //! Moving the CPU from one task to another, and into and out of programs.
 
 use super::exceptions::{self, Frame};
+use super::processors::Processor;
 use super::{registers, segments};
 use core::arch::x86_64::__cpuid_count;
 use core::arch::{asm, naked_asm};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 /// The number in a `Frame` that stands for a system call.
 pub const SYSTEM_CALL: usize = 0x101;
@@ -15,16 +16,14 @@ const CALL_SEGMENTS: u32 = 0xC000_0081;
 const CALL_ENTRY: u32 = 0xC000_0082;
 const CALL_CLEARED_FLAGS: u32 = 0xC000_0084;
 
-/// Where system calls put their data. The CPU does not switch stacks for them,
-/// so the entry has to, before it has any free registers.
-static KERNEL_STACK: AtomicU64 = AtomicU64::new(0);
-static PROGRAM_STACK: AtomicU64 = AtomicU64::new(0);
+/// What the `swapgs` instruction puts in the base of the GS segment.
+const HIDDEN_BASE: u32 = 0xC000_0102;
 
-/// Prepares the CPU for running programs.
+/// Prepares this processor for running programs.
 ///
 /// # Safety
-/// Must be called once, after `cpu::init` and `paging::init`.
-pub unsafe fn init() {
+/// Must be called once on each processor, after `segments::init` and `paging::init`.
+pub unsafe fn init(processor: &'static Processor) {
     let features = __cpuid_count(7, 0);
     let (mut cr0, mut cr4): (u64, u64);
     // SAFETY: reading these has no side effects.
@@ -50,6 +49,7 @@ pub unsafe fn init() {
             options(nostack, preserves_flags));
         registers::write(CALL_SEGMENTS, u64::from(segments::KERNEL_CODE) << 32);
         registers::write(CALL_ENTRY, system_call_entry as *const () as u64);
+        registers::write(HIDDEN_BASE, &raw const *processor as u64);
         // Interrupts, single steps, backwards copying and a few more.
         registers::write(CALL_CLEARED_FLAGS, 0x4_7700);
         let features = registers::read(EXTENDED_FEATURES);
@@ -58,21 +58,25 @@ pub unsafe fn init() {
 }
 
 /// Builds the same `Frame` as an interrupt, and then goes the same way.
+///
+/// The CPU does not switch stacks for system calls, so this has to, before it
+/// has any free registers. For that, the GS segment leads to the `Processor` for
+/// a moment. Interrupts are off here, and nothing else in the kernel uses it.
 #[unsafe(naked)]
 unsafe extern "sysv64" fn system_call_entry() {
     naked_asm!(
-        "mov [rip + {program_stack}], rsp",
-        "mov rsp, [rip + {kernel_stack}]",
+        "swapgs",
+        "mov gs:[8], rsp",
+        "mov rsp, gs:[0]",
         "push {data}",
-        "push qword ptr [rip + {program_stack}]",
+        "push qword ptr gs:[8]",
+        "swapgs",
         "push r11", // the CPU puts the flags here
         "push {code}",
         "push rcx", // and the address to return to here
         "push 0",
         "push {vector}",
         "jmp {common}",
-        program_stack = sym PROGRAM_STACK,
-        kernel_stack = sym KERNEL_STACK,
         data = const segments::PROGRAM_DATA,
         code = const segments::PROGRAM_CODE,
         vector = const SYSTEM_CALL,
@@ -110,7 +114,9 @@ impl VectorRegisters {
 /// # Safety
 /// `top` must be the end of the running task's own stack.
 pub unsafe fn use_kernel_stack(top: u64) {
-    KERNEL_STACK.store(top, Ordering::Relaxed);
+    super::processors::this()
+        .kernel_stack
+        .store(top, Ordering::Relaxed);
     // SAFETY: the caller promises that this is right.
     unsafe { segments::use_kernel_stack(top) };
 }
@@ -188,10 +194,23 @@ pub unsafe fn prepare_program(top: u64, entry: u64, stack: u64, argument: (u64, 
             r15_to_r12: [0; 4],
             rbx: 0,
             rbp: 0,
-            return_to: exceptions::resume as *const () as u64,
+            return_to: exceptions::begin_program as *const () as u64,
         });
     }
     start
+}
+
+/// Runs something with interrupts on, and then leaves them as they were.
+pub fn with_interrupts<R>(action: impl FnOnce() -> R) -> R {
+    let flags: u64;
+    // SAFETY: this is only for the time after `interrupts::init`, and the flags
+    // go back to what they were.
+    unsafe {
+        asm!("pushfq", "pop {}", "sti", out(reg) flags);
+        let result = action();
+        asm!("push {}", "popfq", in(reg) flags);
+        result
+    }
 }
 
 /// Runs something with interrupts off, and then leaves them as they were.

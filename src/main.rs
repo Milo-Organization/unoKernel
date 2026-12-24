@@ -109,7 +109,8 @@ extern "sysv64" fn kernel_main() -> ! {
     );
 
     // SAFETY: runs once, with interrupts off and our own page tables in use.
-    match hardware.and_then(|hardware| unsafe { start_devices(&hardware) }.map(|()| hardware)) {
+    match hardware.and_then(|hardware| unsafe { start_devices(info, &hardware) }.map(|()| hardware))
+    {
         Ok(hardware) => {
             let system = shell::System {
                 info,
@@ -131,11 +132,15 @@ extern "sysv64" fn kernel_main() -> ! {
 ///
 /// # Safety
 /// Must be called once, with interrupts off, after the page tables are set up.
-unsafe fn start_devices(hardware: &acpi::Hardware) -> Result<(), &'static str> {
-    use cpu::{interrupts, timer};
+unsafe fn start_devices(
+    info: &uefi::BootInfo,
+    hardware: &acpi::Hardware,
+) -> Result<(), &'static str> {
+    use cpu::{interrupts, processors, timer};
     // SAFETY: the caller's promise covers all of these, and they run in order.
     unsafe {
         interrupts::init(hardware, &mut FRAMES.lock())?;
+        processors::init();
         match timer::init(hardware.pm_timer) {
             Ok(()) => println!("timer: {} ticks per second", timer::TICKS_PER_SECOND),
             Err(problem) => println!("timer: none, {problem}"),
@@ -156,6 +161,17 @@ unsafe fn start_devices(hardware: &acpi::Hardware) -> Result<(), &'static str> {
         }
         task::init();
         interrupts::enable();
+    }
+    if timer::is_running() {
+        // SAFETY: tasks run, and `hardware` comes from this machine.
+        match unsafe { processors::start_others(info, hardware, &mut FRAMES.lock()) } {
+            Ok(()) => println!(
+                "processors: {} of {} running",
+                processors::count(),
+                hardware.processors.count
+            ),
+            Err(problem) => println!("processors: 1 running, {problem}"),
+        }
     }
     task::add_kernel_task("ps/2", ps2::run).map_err(|_| "there are too many tasks")?;
     if timer::is_running() {
@@ -188,6 +204,8 @@ fn self_test(system: &shell::System) -> ! {
     println!("test: screen ok");
     cpu::timer::self_test(hardware.pm_timer);
     println!("test: timer ok");
+    cpu::processors::self_test(hardware);
+    println!("test: processors ok");
     keyboard::self_test();
     mouse::self_test();
     ps2::self_test();

@@ -337,6 +337,25 @@ impl AddressSpace {
         })
     }
 
+    /// Takes back a page that the program could write to. The program has to be the
+    /// one that is running, because only this processor forgets the page.
+    pub fn remove_program_page(
+        &mut self,
+        address: u64,
+        frames: &mut FrameAllocator,
+    ) -> Result<(), MapError> {
+        self.look_up(address)
+            .filter(|page| PROGRAMS.contains(&address) && page.access == Access::ReadWrite)
+            .ok_or(MapError::NotMapped)?;
+        // SAFETY: the memory belongs to the program, which does not want it any
+        // more. Each page has a frame of its own.
+        unsafe {
+            let page = self.unmap(address)?;
+            frames.free(Frame::from_address(page));
+        }
+        Ok(())
+    }
+
     /// Frees everything that belongs to the program, and the tables themselves.
     ///
     /// # Safety
@@ -561,9 +580,9 @@ pub unsafe fn init(info: &BootInfo, frames: &mut FrameAllocator) -> Result<(), M
     let space = build(info, false, frames)?;
     let firmware_space = build(info, true, frames)?;
 
-    // SAFETY: everything the kernel uses is mapped where it was before.
-    unsafe { activate(&space) };
     *KERNEL_SPACE.lock() = Some(space);
+    // SAFETY: everything the kernel uses is mapped where it was before.
+    unsafe { use_here() };
     FIRMWARE_ROOT.store(firmware_space.root, Ordering::Relaxed);
     Ok(())
 }
@@ -656,22 +675,39 @@ const CR0_WRITE_PROTECT: u64 = 1 << 16;
 const CR4_GLOBAL_PAGES: u64 = 1 << 7;
 const CR4_FIVE_LEVELS: u64 = 1 << 12;
 
+/// The settings that all processors get. The firmware of the first one picked
+/// some of them, such as the number of levels.
+static CR0: AtomicU64 = AtomicU64::new(0);
+static CR4: AtomicU64 = AtomicU64::new(0);
+
+fn read_cr4() -> u64 {
+    let cr4: u64;
+    // SAFETY: reading CR4 has no side effects.
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    cr4
+}
+
+/// Switches to the kernel's address space.
+///
 /// # Safety
-/// `space` must map everything in use at its current address.
-unsafe fn activate(space: &AddressSpace) {
+/// It must map everything in use at its current address. The first processor
+/// must do this before any other one.
+pub unsafe fn use_here() {
+    if CR4.load(Ordering::Relaxed) == 0 {
+        let cr0: u64;
+        // SAFETY: reading CR0 has no side effects.
+        unsafe { asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags)) };
+        CR0.store(cr0 | CR0_WRITE_PROTECT, Ordering::Relaxed);
+        CR4.store(read_cr4() & !CR4_GLOBAL_PAGES, Ordering::Relaxed);
+    }
     // SAFETY: these settings only affect paging, and the caller promises that
-    // `space` is complete.
+    // the address space is complete.
     unsafe {
         registers::write(
             EXTENDED_FEATURES,
             registers::read(EXTENDED_FEATURES) | ENABLE_NO_EXECUTE,
         );
         registers::write(PAGE_ATTRIBUTES, MEMORY_TYPES);
-
-        let cr4: u64;
-        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        let cr0: u64;
-        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         asm!(
             "mov cr3, {root}",
             // The CPU keeps pages marked global across that. Turning the
@@ -681,19 +717,60 @@ unsafe fn activate(space: &AddressSpace) {
             "mov cr0, {cr0}",
             // The screen changed its memory type, so empty the caches.
             "wbinvd",
-            root = in(reg) space.root,
-            cr4 = in(reg) cr4 & !CR4_GLOBAL_PAGES,
-            cr0 = in(reg) cr0 | CR0_WRITE_PROTECT,
+            root = in(reg) kernel_root(),
+            cr4 = in(reg) CR4.load(Ordering::Relaxed),
+            cr0 = in(reg) CR0.load(Ordering::Relaxed),
             options(nostack, preserves_flags)
         );
     }
 }
 
 fn paging_levels() -> u32 {
-    let cr4: u64;
-    // SAFETY: reading CR4 has no side effects.
-    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
-    if cr4 & CR4_FIVE_LEVELS != 0 { 5 } else { 4 }
+    if read_cr4() & CR4_FIVE_LEVELS != 0 {
+        5
+    } else {
+        4
+    }
+}
+
+/// What another processor needs in CR4 to turn on paging.
+pub fn first_cr4() -> u32 {
+    const PHYSICAL_ADDRESS_EXTENSION: u64 = 1 << 5;
+    (PHYSICAL_ADDRESS_EXTENSION | read_cr4() & CR4_FIVE_LEVELS) as u32
+}
+
+/// Prepares two pages below 4 GiB for other processors to start in. The one at
+/// `code` can run code from then on, and the one at `root` becomes the top table
+/// of an address space that has all of the kernel.
+///
+/// # Safety
+/// `init` must have run, and nothing else may use the pages.
+pub unsafe fn prepare_start(
+    code: u64,
+    root: u64,
+    frames: &mut FrameAllocator,
+) -> Result<(), MapError> {
+    // The kernel's own address space never has code that could be changed, not
+    // even for this. The one of the firmware is different anyway.
+    let mut space = AddressSpace {
+        root: FIRMWARE_ROOT.load(Ordering::Relaxed),
+        levels: paging_levels(),
+    };
+    // SAFETY: only the firmware uses that address space, and it is not running.
+    // The page for the table is free.
+    unsafe {
+        space.unmap(code)?;
+        space.map(
+            code,
+            code,
+            FRAME_SIZE,
+            Access::Execute,
+            Caching::Normal,
+            frames,
+        )?;
+        ptr::copy_nonoverlapping(space.root as *const u64, root as *mut u64, 512);
+    }
+    Ok(())
 }
 
 fn supports_no_execute() -> bool {

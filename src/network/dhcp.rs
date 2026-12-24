@@ -35,7 +35,7 @@ pub struct Lease {
     pub address: Ipv4Addr,
     pub mask: Ipv4Addr,
     pub router: Option<Ipv4Addr>,
-    pub name_server: Option<Ipv4Addr>,
+    pub name_servers: [Option<Ipv4Addr>; 2],
     pub server: Ipv4Addr,
     /// How long, in seconds.
     pub time: u32,
@@ -107,7 +107,8 @@ pub fn parse(data: &[u8], number: u32, address: HardwareAddress) -> Option<Answe
         return None;
     }
     let (mut kind, mut time) = (0, 3600);
-    let (mut mask, mut router, mut name_server, mut server) = (None, None, None, None);
+    let (mut mask, mut router, mut server) = (None, None, None);
+    let mut name_servers = [None; 2];
     let mut options = &data[OPTIONS + 4..];
     loop {
         let (&option, rest) = options.split_first()?;
@@ -127,7 +128,7 @@ pub fn parse(data: &[u8], number: u32, address: HardwareAddress) -> Option<Answe
             MASK => mask = address_at(value, 0),
             // There can be several, and the first one is the best.
             ROUTER => router = address_at(value, 0),
-            NAME_SERVER => name_server = address_at(value, 0),
+            NAME_SERVER => name_servers = [address_at(value, 0), address_at(value, 4)],
             SERVER => server = address_at(value, 0),
             LEASE_TIME => time = u32_at(value, 0)?,
             _ => {}
@@ -147,7 +148,7 @@ pub fn parse(data: &[u8], number: u32, address: HardwareAddress) -> Option<Answe
         address: own,
         mask,
         router,
-        name_server,
+        name_servers,
         server: server?,
         time: time.max(60),
     };
@@ -175,7 +176,7 @@ pub fn self_test() {
         address: Ipv4Addr::new(10, 0, 0, 5),
         mask: Ipv4Addr::new(255, 255, 255, 0),
         router: Some(Ipv4Addr::new(10, 0, 0, 1)),
-        name_server: None,
+        name_servers: [None; 2],
         server: Ipv4Addr::new(10, 0, 0, 1),
         time: 3600,
     };

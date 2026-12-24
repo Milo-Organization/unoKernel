@@ -15,6 +15,9 @@ pub const FRAME_SIZE: u64 = 4096;
 /// Memory below 1 MiB is kept back, because other CPUs have to start there.
 const FIRST_FRAME: u64 = 0x10_0000 / FRAME_SIZE;
 
+/// Some devices cannot use memory above this, which is at 4 GiB.
+const LOW_FRAMES: u64 = (1 << 32) / FRAME_SIZE;
+
 /// x86_64 physical addresses have at most 52 bits.
 const MAX_FRAMES: u64 = (1 << 52) / FRAME_SIZE;
 
@@ -57,6 +60,8 @@ pub struct FrameAllocator {
     used: &'static mut [u64],
     /// The word of `used` where the next search starts.
     hint: usize,
+    /// The same for memory below 4 GiB.
+    low_hint: usize,
     free: usize,
     total: usize,
     reclaimed: bool,
@@ -68,6 +73,7 @@ impl FrameAllocator {
             managed: &mut [],
             used: &mut [],
             hint: 0,
+            low_hint: 0,
             free: 0,
             total: 0,
             reclaimed: false,
@@ -171,6 +177,13 @@ impl FrameAllocator {
         }
         self.free += added;
         self.total += added;
+        // Use memory above 4 GiB first, if there is any. The rest is precious,
+        // because every device can use it.
+        let low_words = (LOW_FRAMES / 64) as usize;
+        if self.managed.len() > low_words {
+            self.low_hint = self.hint;
+            self.hint = low_words;
+        }
         Ok(())
     }
 
@@ -179,16 +192,33 @@ impl FrameAllocator {
         if self.free == 0 {
             return None;
         }
-        // Continuing where the last search ended skips the memory that filled
-        // up earlier. Freed frames behind the hint are found after wrapping.
-        let word = (self.hint..self.used.len())
-            .chain(0..self.hint)
-            .find(|&word| self.used[word] != u64::MAX)?;
+        let word = self.find(self.hint, self.used.len())?;
+        self.hint = word;
+        Some(self.take(word))
+    }
+
+    /// The same for a frame below 4 GiB.
+    pub fn allocate_low(&mut self) -> Option<Frame> {
+        let end = self.used.len().min((LOW_FRAMES / 64) as usize);
+        let word = self.find(self.low_hint.min(end), end)?;
+        self.low_hint = word;
+        Some(self.take(word))
+    }
+
+    /// Finds a word with a free frame. Continuing where the last search ended
+    /// skips the memory that filled up earlier. Freed frames behind the hint are
+    /// found after wrapping.
+    fn find(&self, hint: usize, end: usize) -> Option<usize> {
+        (hint..end)
+            .chain(0..hint)
+            .find(|&word| self.used[word] != u64::MAX)
+    }
+
+    fn take(&mut self, word: usize) -> Frame {
         let bit = self.used[word].trailing_ones();
         self.used[word] |= 1 << bit;
-        self.hint = word;
         self.free -= 1;
-        Some(Frame((word as u64 * 64 + u64::from(bit)) * FRAME_SIZE))
+        Frame((word as u64 * 64 + u64::from(bit)) * FRAME_SIZE)
     }
 
     /// Takes a frame back. Panics if it is already free or was never ours.
@@ -319,7 +349,12 @@ const TEST_FRAMES: usize = 80;
 
 /// Panics if the allocator misbehaves, and leaves it as it was otherwise.
 pub fn self_test(frames: &mut FrameAllocator) {
-    let (free, hint) = (frames.free, frames.hint);
+    let (free, hints) = (frames.free, (frames.hint, frames.low_hint));
+    // One of the tests needs memory that is not too far up.
+    if frames.managed.len() > (LOW_FRAMES / 64) as usize {
+        frames.hint = frames.low_hint;
+    }
+    let hint = frames.hint;
     let held: [Frame; TEST_FRAMES] =
         core::array::from_fn(|_| frames.allocate().expect("too little memory to test"));
     assert_eq!(frames.free_frames(), free - TEST_FRAMES);
@@ -352,7 +387,10 @@ pub fn self_test(frames: &mut FrameAllocator) {
     let again = frames.allocate().expect("freed frames are available");
     assert_eq!(again.address(), first);
     frames.free(again);
-    frames.hint = hint;
+    let low = frames.allocate_low().expect("a low frame is free");
+    assert!(low.address() < 1 << 32);
+    frames.free(low);
+    (frames.hint, frames.low_hint) = hints;
     assert_eq!(frames.free_frames(), free);
 }
 

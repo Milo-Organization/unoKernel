@@ -1,10 +1,10 @@
-//! Intel's gigabit network cards. They have worked the same way since 2000, and
-//! many boards have one built in.
+//! Intel's network cards. They have worked the same way since 2000, and many
+//! boards have one built in. The latest ones reach 2.5 gigabits.
 //!
 //! There is no standard for built-in network cards, so drivers have to know the
 //! numbers of all models that they work with.
 
-use super::{Driver, FRAME_CAPACITY, HardwareAddress};
+use super::{Driver, FRAME_CAPACITY, HardwareAddress, new_pages};
 use crate::drivers::pci::{Device, Registers, SharedPage};
 use crate::process::task;
 use crate::util::text::Text;
@@ -64,6 +64,36 @@ const MODELS: [RangeInclusive<u16>; 46] = [
     0x57B7..=0x57B9,
 ];
 
+/// Models of the families igb and igc. They have several lists for packets, which
+/// are off after a reset, and their entries look different.
+const IGB_MODELS: [RangeInclusive<u16>; 16] = [
+    0x0438..=0x0440,
+    0x10A7..=0x10A9,
+    0x10C9..=0x10C9,
+    0x10D6..=0x10D6,
+    0x10E6..=0x10E8,
+    0x150A..=0x150A,
+    0x150D..=0x1511,
+    0x1516..=0x1518,
+    0x1521..=0x1524,
+    0x1526..=0x1527,
+    0x1533..=0x1533,
+    0x1536..=0x1539,
+    0x1546..=0x1546,
+    0x157B..=0x157C,
+    0x1F40..=0x1F41,
+    0x1F45..=0x1F45,
+];
+const IGC_MODELS: [RangeInclusive<u16>; 7] = [
+    0x0D9F..=0x0D9F,
+    0x125B..=0x125F,
+    0x15F2..=0x15F3,
+    0x15F7..=0x15F8,
+    0x3100..=0x3102,
+    0x5502..=0x5503,
+    0x5F40..=0x5F41,
+];
+
 // Registers.
 const CONTROL: u64 = 0x0000;
 const STATUS: u64 = 0x0008;
@@ -79,8 +109,11 @@ const OWN_ADDRESS: u64 = 0x5400;
 
 // Registers of a list of packets.
 const LIST_SIZE: u64 = 0x08;
+/// Only for received packets, and later models.
+const LIST_FORMAT: u64 = 0x0C;
 const LIST_START: u64 = 0x10;
 const LIST_END: u64 = 0x18;
+const LIST_STATE: u64 = 0x28;
 
 const RECEIVE_COUNT: usize = 32;
 const SEND_COUNT: usize = 8;
@@ -93,14 +126,21 @@ const DONE: u32 = 1 << 0;
 pub fn is_supported(device: &Device) -> bool {
     const NETWORK: u8 = 2;
     let (maker, model) = device.model();
-    device.kind()[0] == NETWORK
-        && maker == INTEL
-        && MODELS.iter().any(|models| models.contains(&model))
+    device.kind()[0] == NETWORK && maker == INTEL && (is_in(&MODELS, model) || is_later(model))
+}
+
+fn is_later(model: u16) -> bool {
+    is_in(&IGB_MODELS, model) || is_in(&IGC_MODELS, model)
+}
+
+fn is_in(models: &[RangeInclusive<u16>], model: u16) -> bool {
+    models.iter().any(|models| models.contains(&model))
 }
 
 pub struct Card {
     registers: Registers,
     model: u16,
+    is_later: bool,
     address: HardwareAddress,
     received: [SharedPage; RECEIVE_COUNT],
     receive_list: SharedPage,
@@ -108,14 +148,6 @@ pub struct Card {
     to_send: [SharedPage; SEND_COUNT],
     send_list: SharedPage,
     next_to_send: usize,
-}
-
-fn new_pages<const N: usize>() -> Result<[SharedPage; N], &'static str> {
-    let mut pages = [const { None }; N];
-    for page in &mut pages {
-        *page = Some(SharedPage::new(true)?);
-    }
-    Ok(pages.map(|page| page.expect("all of them were just filled")))
 }
 
 impl Card {
@@ -179,11 +211,12 @@ impl Card {
             let card = Self {
                 registers,
                 model: device.model().1,
+                is_later: is_later(device.model().1),
                 address,
-                received: new_pages()?,
+                received: new_pages(true)?,
                 receive_list: SharedPage::new(true)?,
                 next_received: 0,
-                to_send: new_pages()?,
+                to_send: new_pages(true)?,
                 send_list: SharedPage::new(true)?,
                 next_to_send: 0,
             };
@@ -203,6 +236,24 @@ impl Card {
                 registers.write(offset + LIST_START, 0);
                 registers.write(offset + LIST_END, 0);
             }
+            if is_in(&IGB_MODELS, card.model) {
+                card.start_cable();
+            }
+            if card.is_later {
+                const NEW_ENTRIES: u32 = 1 << 25;
+                const BUFFERS_OF_2_KIB: u32 = 2;
+                let format = NEW_ENTRIES | BUFFERS_OF_2_KIB;
+                registers.write(RECEIVE_LIST + LIST_FORMAT, format);
+                for list in [RECEIVE_LIST, SEND_LIST] {
+                    const LIST_ON: u32 = 1 << 25;
+                    let state = registers.read(list + LIST_STATE);
+                    registers.write(list + LIST_STATE, state | LIST_ON);
+                    let is_on = || registers.read(list + LIST_STATE) & LIST_ON != 0;
+                    if !task::poll_for(100, is_on) {
+                        return Err("the network card does not turn on");
+                    }
+                }
+            }
             registers.write(RECEIVE_CONTROL, ON | FOR_EVERYONE | WITHOUT_CHECKSUM);
             // One entry stays free, or a full list would look like an empty one.
             registers.write(RECEIVE_LIST + LIST_END, RECEIVE_COUNT as u32 - 1);
@@ -212,6 +263,22 @@ impl Card {
             registers.write(SEND_CONTROL, ON | settings);
             Ok(card)
         }
+    }
+
+    /// Lets the part that talks over the cable agree on a speed with the other
+    /// end. Most models do that by themselves.
+    ///
+    /// # Safety
+    /// The card must be one of `IGB_MODELS`.
+    unsafe fn start_cable(&self) {
+        const CABLE: u64 = 0x0020;
+        const WRITE: u32 = 1 << 26;
+        const PART: u32 = 1 << 21;
+        const NEGOTIATE_AGAIN: u32 = 0x1200;
+        const IS_READY: u32 = 1 << 28;
+        // SAFETY: the caller promises that the card has this.
+        unsafe { self.registers.write(CABLE, WRITE | PART | NEGOTIATE_AGAIN) };
+        task::poll_for(20, || self.registers.read(CABLE) & IS_READY != 0);
     }
 }
 
@@ -237,6 +304,8 @@ impl Driver for Card {
         const IS_WHOLE: u32 = 1 << 24;
         const ADD_CHECKSUM: u32 = 1 << 25;
         const REPORT: u32 = 1 << 27;
+        const NEW_ENTRY: u32 = 1 << 29;
+        const WITH_DATA: u32 = 0b11 << 20;
 
         let place = self.next_to_send;
         let state: u32 = self.send_list.read(place * ENTRY + 12);
@@ -244,8 +313,16 @@ impl Driver for Card {
             return false;
         }
         self.to_send[place].copy_from(packet);
-        let command = packet.len() as u32 | IS_WHOLE | ADD_CHECKSUM | REPORT;
-        self.send_list.write(place * ENTRY + 12, 0u32);
+        let length = packet.len() as u32;
+        let command = length | IS_WHOLE | ADD_CHECKSUM | REPORT;
+        let (command, state) = if self.is_later {
+            (command | NEW_ENTRY | WITH_DATA, length << 14)
+        } else {
+            (command, 0)
+        };
+        self.send_list
+            .write(place * ENTRY, self.to_send[place].address());
+        self.send_list.write(place * ENTRY + 12, state);
         self.send_list.write(place * ENTRY + 8, command);
         self.next_to_send = (place + 1) % SEND_COUNT;
         // SAFETY: the entry is complete.
@@ -258,22 +335,29 @@ impl Driver for Card {
 
     fn receive(&mut self, buffer: &mut [u8; FRAME_CAPACITY]) -> Option<usize> {
         const IS_WHOLE: u32 = 1 << 1;
-        const ERRORS: u32 = 0xFF00;
+        // The new entries have the state and the length the other way around.
+        let (state_at, length_at, errors) = if self.is_later {
+            (8, 12, 0xB700_0000)
+        } else {
+            (12, 8, 0xFF00)
+        };
 
         // Damaged packets, and ones that are too long, get left out.
         for _ in 0..RECEIVE_COUNT {
             let place = self.next_received;
-            let state: u32 = self.receive_list.read(place * ENTRY + 12);
+            let state: u32 = self.receive_list.read(place * ENTRY + state_at);
             if state & DONE == 0 {
                 return None;
             }
             fence(Ordering::SeqCst);
-            let length: u16 = self.receive_list.read(place * ENTRY + 8);
+            let length: u16 = self.receive_list.read(place * ENTRY + length_at);
             let length = usize::from(length);
-            let is_good = state & (IS_WHOLE | ERRORS) == IS_WHOLE && length <= FRAME_CAPACITY;
+            let is_good = state & (IS_WHOLE | errors) == IS_WHOLE && length <= FRAME_CAPACITY;
             if is_good {
                 self.received[place].copy_to(&mut buffer[..length]);
             }
+            let address = self.received[place].address();
+            self.receive_list.write(place * ENTRY, address);
             self.receive_list.write(place * ENTRY + 8, 0u64);
             self.next_received = (place + 1) % RECEIVE_COUNT;
             // SAFETY: the card may use this entry again.

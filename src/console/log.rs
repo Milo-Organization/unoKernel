@@ -1,13 +1,16 @@
 //! `print!` and `println!`, which write to the serial port and the screen.
 
 use crate::console::screen::{Console, Framebuffer, PanicScreen};
+use crate::cpu::{self, processors};
 use crate::{drivers::serial::Serial, util::sync::SpinLock};
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static SCREEN: SpinLock<Option<Console>> = SpinLock::new(None);
 static PANIC_SCREEN: SpinLock<Option<PanicScreen>> = SpinLock::new(None);
-static PANICKING: AtomicBool = AtomicBool::new(false);
+/// The processor that reports a crash, or `NONE`.
+static PANICKING: AtomicUsize = AtomicUsize::new(NONE);
+const NONE: usize = usize::MAX;
 /// Is there a loading bar to move?
 static SPLASHING: AtomicBool = AtomicBool::new(false);
 
@@ -73,52 +76,69 @@ pub fn end_splash() {
     }
 }
 
-/// Call this before reporting a crash the kernel will not return from.
+/// Call this before reporting a crash the kernel will not return from. It stops
+/// all other processors. If one of them is already reporting a crash, this one
+/// stops instead.
 pub fn start_panic() {
-    PANICKING.store(true, Ordering::Relaxed);
-    end_splash();
+    let me = processors::index();
+    match PANICKING.compare_exchange(NONE, me, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => {
+            processors::stop_others();
+            end_splash();
+        }
+        // Reporting it can crash as well.
+        Err(other) if other == me => {}
+        Err(_) => cpu::halt(),
+    }
+}
+
+/// Has another processor crashed?
+pub fn is_other_panicking() -> bool {
+    let panicking = PANICKING.load(Ordering::SeqCst);
+    panicking != NONE && panicking != processors::index()
 }
 
 pub fn write(args: fmt::Arguments) {
     let _ = Serial.write_fmt(args);
-    // Never wait for these locks. If one is taken, this is a crash that hit
-    // while drawing, and its holder will not run again.
+    if PANICKING.load(Ordering::Relaxed) == NONE {
+        with_console(|console| {
+            let _ = console.write_fmt(args);
+        });
+        return;
+    }
+    // Never wait for these locks now. If one is taken, the crash hit while
+    // drawing, and its holder will not run again.
     if let Some(mut screen) = SCREEN.try_lock()
         && let Some(console) = screen.as_mut()
     {
         let _ = console.write_fmt(args);
-    } else if PANICKING.load(Ordering::Relaxed)
-        && let Some(mut screen) = PANIC_SCREEN.try_lock()
+    } else if let Some(mut screen) = PANIC_SCREEN.try_lock()
         && let Some(screen) = screen.as_mut()
     {
         let _ = screen.write_fmt(args);
     }
 }
 
-pub fn clear_screen() {
-    if let Some(mut screen) = SCREEN.try_lock()
-        && let Some(console) = screen.as_mut()
-    {
-        console.clear();
+/// Waits for the screen. Only interrupt handlers and the processor that runs the
+/// kernel use it, so that never takes long.
+fn with_console(action: impl FnOnce(&mut Console)) {
+    if let Some(console) = SCREEN.lock().as_mut() {
+        action(console);
     }
+}
+
+pub fn clear_screen() {
+    with_console(Console::clear);
 }
 
 /// Shows or hides a mark where the next character goes.
 pub fn show_cursor(visible: bool) {
-    if let Some(mut screen) = SCREEN.try_lock()
-        && let Some(console) = screen.as_mut()
-    {
-        console.show_cursor(visible);
-    }
+    with_console(|console| console.show_cursor(visible));
 }
 
 /// Shows where the mouse is.
 pub fn show_pointer(x: usize, y: usize) {
-    if let Some(mut screen) = SCREEN.try_lock()
-        && let Some(console) = screen.as_mut()
-    {
-        console.show_pointer(x, y);
-    }
+    with_console(|console| console.show_pointer(x, y));
 }
 
 #[macro_export]

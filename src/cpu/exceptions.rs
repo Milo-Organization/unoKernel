@@ -2,8 +2,9 @@
 //! Hardware interrupts come in the same way, and are passed on from here.
 
 use super::segments::{self, CRITICAL_STACK, KERNEL_CODE, TablePointer};
-use super::{context, interrupts};
+use super::{context, interrupts, processors};
 use crate::abi::Ending;
+use crate::console::log;
 use crate::memory::frames::FRAME_SIZE;
 use crate::util::sync::BootCell;
 use crate::{print, println, process::syscall, process::task};
@@ -170,6 +171,21 @@ pub unsafe extern "sysv64" fn common_entry() {
     )
 }
 
+/// Where a new program starts, after `context::switch`.
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn begin_program() {
+    extern "sysv64" fn leave() {
+        processors::leave_kernel();
+    }
+    naked_asm!(
+        // The `Frame` has 22 values, so the stack is aligned here.
+        "call {leave}",
+        "jmp {resume}",
+        leave = sym leave,
+        resume = sym resume,
+    )
+}
+
 /// Goes back to the code that the `Frame` on the stack describes.
 #[unsafe(naked)]
 pub unsafe extern "sysv64" fn resume() {
@@ -282,9 +298,7 @@ fn is_critical(vector: usize) -> bool {
 }
 
 /// Says what a program did wrong. The kernel goes on without it.
-fn describe_crash(frame: &Frame, vector: usize) {
-    // Interrupts are still off, so this is about the same page fault.
-    let address = page_fault_address();
+fn describe_crash(frame: &Frame, vector: usize, address: u64) {
     println!(
         "{} crashed at {:#x}: {}",
         task::current_name(),
@@ -313,21 +327,31 @@ fn describe_page_fault(frame: &Frame, address: u64) {
 extern "sysv64" fn handle(frame: &mut Frame) {
     let vector = frame.vector as usize;
     if frame.is_from_program() && !is_critical(vector) {
+        // The next page fault on this processor changes this.
+        let address = page_fault_address();
+        let is_interrupt = vector >= ENTRIES.len() && vector != context::SYSTEM_CALL;
+        if is_interrupt {
+            interrupts::handle(vector);
+        }
+        // SAFETY: the program was running with interrupts on.
+        unsafe { interrupts::enable() };
+        processors::enter_kernel();
         match vector {
             context::SYSTEM_CALL => syscall::handle(frame),
-            0..32 => {
-                describe_crash(frame, vector);
-                task::finish(Ending::Crashed);
-            }
+            _ if is_interrupt => task::give_way(),
             _ => {
-                interrupts::handle(vector);
-                task::give_way();
+                describe_crash(frame, vector, address);
+                task::finish(Ending::Crashed);
             }
         }
         if task::is_stopping() {
             task::finish(Ending::Stopped);
         }
+        processors::leave_kernel();
         return;
+    }
+    if vector == NON_MASKABLE && log::is_other_panicking() {
+        super::halt();
     }
     if vector >= ENTRIES.len() {
         interrupts::handle(vector);
@@ -341,7 +365,7 @@ extern "sysv64" fn handle(frame: &mut Frame) {
         frame.rip = attempt_failed as *const () as u64;
         return;
     }
-    crate::console::log::start_panic();
+    log::start_panic();
     println!("\nCPU exception {vector}: {}", NAMES[vector]);
     let address = page_fault_address();
     if vector == PAGE_FAULT {
@@ -401,6 +425,7 @@ pub unsafe fn prepare() {
         interrupts::TIMER => entry::<{ interrupts::TIMER }>,
         interrupts::KEYBOARD => entry::<{ interrupts::KEYBOARD }>,
         interrupts::MOUSE => entry::<{ interrupts::MOUSE }>,
+        interrupts::WAKE => entry::<{ interrupts::WAKE }>,
         interrupts::SPURIOUS => entry::<{ interrupts::SPURIOUS }>,
         _ => entry::<{ interrupts::UNEXPECTED }>,
     };

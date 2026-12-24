@@ -74,9 +74,9 @@ function Build-Kernel($name, $features) {
     return $folder
 }
 
-function Start-Qemu($folder, $extra) {
+function Start-Qemu($folder, $memory, $extra) {
     $options = @(
-        '-machine', 'q35', '-m', '256M',
+        '-machine', 'q35', '-smp', '4', '-m', $memory,
         '-drive', "`"if=pflash,format=raw,unit=0,readonly=on,file=$firmware`"",
         '-drive', 'format=raw,file=fat:rw:esp'
     ) + $extra
@@ -103,7 +103,7 @@ if (-not $Test) {
     $stick = Join-Path $folder 'usb.img'
     if (-not (Test-Path -LiteralPath $stick)) { New-Disk $stick 16 }
     $sound = if ($env:OS -eq 'Windows_NT') { 'dsound' } else { 'none' }
-    $process = Start-Qemu $folder @('-serial', 'stdio', '-device', 'qemu-xhci', '-device', 'usb-kbd',
+    $process = Start-Qemu $folder '1G' @('-serial', 'stdio', '-device', 'qemu-xhci', '-device', 'usb-kbd',
         '-device', 'usb-tablet', '-audiodev', "$sound,id=sound", '-device', 'intel-hda',
         '-device', 'hda-output,audiodev=sound', '-nic', 'user,model=e1000e',
         '-drive', 'if=none,id=storage,format=raw,file=disk.img', '-device', 'nvme,serial=uno,drive=storage',
@@ -159,7 +159,7 @@ try {
     foreach ($t in $tests) {
         # With icount, time in the virtual machine depends on the instructions it
         # runs. Otherwise it would lose timer ticks when the computer is busy.
-        $t.Process = Start-Qemu $t.Folder @('-display', 'none', '-no-reboot', '-serial', 'file:serial.txt',
+        $t.Process = Start-Qemu $t.Folder '256M' @('-display', 'none', '-no-reboot', '-serial', 'file:serial.txt',
             '-icount', 'shift=2,sleep=off',
             '-device', 'qemu-xhci,id=usb,p2=8,p3=8', '-device', 'usb-kbd,bus=usb.0,port=1',
             '-device', 'usb-hub,bus=usb.0,port=2', '-device', 'usb-kbd,bus=usb.0,port=2.3',

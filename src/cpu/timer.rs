@@ -1,8 +1,8 @@
-//! A steady tick from the local APIC's timer.
+//! The time, and a steady tick from the timer of each processor's local APIC.
 
 use super::interrupts::{self, read_apic, write_apic};
-use super::port;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use super::{port, processors};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 pub const TICKS_PER_SECOND: u64 = 100;
 
@@ -14,62 +14,88 @@ const PM_TIMER_MASK: u32 = 0x00FF_FFFF;
 const PERIODIC: u32 = 1 << 17;
 const DIVIDE_BY_16: u32 = 0b0011;
 
-static TICKS: AtomicU64 = AtomicU64::new(0);
-static RUNNING: AtomicBool = AtomicBool::new(false);
-/// What the APIC's timer counts down from for each tick.
-static PERIOD: AtomicU32 = AtomicU32::new(1);
-/// The latest time that `microseconds` returned.
-static LATEST: AtomicU64 = AtomicU64::new(0);
+/// The I/O port of the power management timer, or zero before it is known.
+static PORT: AtomicU16 = AtomicU16::new(0);
+/// What the power management timer would have counted to if it had more bits.
+/// This goes on whenever someone asks for the time, and at least with each tick.
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+/// The same at the time when the clock started.
+static CLOCK_START: AtomicU64 = AtomicU64::new(0);
+/// What the APIC's timer counts down from for each tick. It has the same speed
+/// on all processors. Zero means that the timer does not run.
+static PERIOD: AtomicU32 = AtomicU32::new(0);
 
 /// Without a timer nothing can take turns on the CPU, or give up on a device.
 pub fn is_running() -> bool {
-    RUNNING.load(Ordering::Relaxed)
+    PERIOD.load(Ordering::Relaxed) != 0
 }
 
-/// Called by the interrupt handler.
+/// Called by the interrupt handler, on every processor.
 pub fn tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    processors::this().ticks.fetch_add(1, Ordering::Relaxed);
+    steps();
 }
 
-/// Time since the timer started.
-pub fn milliseconds() -> u64 {
-    TICKS.load(Ordering::Relaxed) * 1000 / TICKS_PER_SECOND
+fn read_pm_timer(port: u16) -> u32 {
+    // SAFETY: ACPI says that this port is the timer, and reading it is harmless.
+    unsafe { port::read_u32(port) & PM_TIMER_MASK }
 }
 
-/// The same, but more exact. It never goes back.
-pub fn microseconds() -> u64 {
-    const TICK: u64 = 1_000_000 / TICKS_PER_SECOND;
-    if !is_running() {
+/// How often the power management timer has counted since the clock started. All
+/// processors see the same timer, and this never goes back on any of them.
+fn steps() -> u64 {
+    let port = PORT.load(Ordering::Relaxed);
+    if port == 0 {
         return 0;
     }
-    loop {
-        let ticks = TICKS.load(Ordering::Relaxed);
-        // SAFETY: the timer runs, so the local APIC is ready.
-        let left = unsafe { read_apic(interrupts::TIMER_COUNT) };
-        // A tick in between would make it unclear which one the count is from.
-        if ticks == TICKS.load(Ordering::Relaxed) {
-            let period = PERIOD.load(Ordering::Relaxed);
-            let passed = u64::from(period.saturating_sub(left));
-            let mut now = ticks * TICK + passed * TICK / u64::from(period);
-            if now < LATEST.load(Ordering::Relaxed) {
-                // The count has started over, but its interrupt is yet to come.
-                now += TICK;
-            }
-            return now.max(LATEST.fetch_max(now, Ordering::Relaxed));
+    let before = CLOCK.load(Ordering::SeqCst);
+    let passed = read_pm_timer(port).wrapping_sub(before as u32) & PM_TIMER_MASK;
+    let now = before + u64::from(passed);
+    now.max(CLOCK.fetch_max(now, Ordering::SeqCst)) - CLOCK_START.load(Ordering::Relaxed)
+}
+
+/// Time since the clock started, in parts of a second.
+fn time_in(parts: u64) -> u64 {
+    let steps = steps();
+    steps / PM_TIMER_SPEED * parts + steps % PM_TIMER_SPEED * parts / PM_TIMER_SPEED
+}
+
+pub fn milliseconds() -> u64 {
+    time_in(1000)
+}
+
+pub fn microseconds() -> u64 {
+    time_in(1_000_000)
+}
+
+/// Waits without letting anything else run. Returns whether `done` came true in
+/// this number of microseconds.
+pub fn wait_until(microseconds: u64, done: impl Fn() -> bool) -> bool {
+    let end = self::microseconds() + microseconds;
+    while !done() {
+        if self::microseconds() > end {
+            return done();
+        }
+        // Reading the timer all the time would slow other processors down.
+        for _ in 0..50 {
+            core::hint::spin_loop();
         }
     }
+    true
+}
+
+pub fn wait_exactly(microseconds: u64) {
+    wait_until(microseconds, || false);
 }
 
 /// Waits by watching the power management timer, and returns how many of its
 /// steps went by. That can be a bit more than asked for.
 fn wait_pm_timer(port: u16, steps: u32) -> Result<u32, &'static str> {
-    // SAFETY: ACPI says that this port is the timer, and reading it is harmless.
-    let read = || unsafe { port::read_u32(port) } & PM_TIMER_MASK;
-    let start = read();
+    let start = read_pm_timer(port);
     let mut idle = 0;
     let mut last = 0;
     while last < steps {
-        let passed = read().wrapping_sub(start) & PM_TIMER_MASK;
+        let passed = read_pm_timer(port).wrapping_sub(start) & PM_TIMER_MASK;
         idle = if passed == last { idle + 1 } else { 0 };
         if idle > 100_000 {
             return Err("the power management timer does not run");
@@ -104,27 +130,48 @@ pub unsafe fn init(pm_timer: Option<u16>) -> Result<(), &'static str> {
             .ok()
             .filter(|&period| period > 0)
             .ok_or("the APIC timer runs at an impossible speed")?;
+        let now = read_pm_timer(port).into();
+        CLOCK.store(now, Ordering::Relaxed);
+        CLOCK_START.store(now, Ordering::Relaxed);
+        PORT.store(port, Ordering::Relaxed);
+        PERIOD.store(period, Ordering::Relaxed);
+        start_here();
+    }
+    Ok(())
+}
+
+/// Starts the timer of this processor. Only the first one has to measure.
+///
+/// # Safety
+/// The local APIC of this processor must be ready.
+pub unsafe fn start_here() {
+    let period = PERIOD.load(Ordering::Relaxed);
+    if period == 0 {
+        return;
+    }
+    // SAFETY: the caller promises that the local APIC is ready.
+    unsafe {
+        write_apic(interrupts::TIMER_DIVIDER, DIVIDE_BY_16);
         write_apic(
             interrupts::TIMER_VECTOR,
             PERIODIC | interrupts::TIMER as u32,
         );
-        PERIOD.store(period, Ordering::Relaxed);
         write_apic(interrupts::TIMER_START, period);
     }
-    RUNNING.store(true, Ordering::Relaxed);
-    Ok(())
 }
 
 /// Checks that ticks arrive, and at the right speed.
 pub fn self_test(pm_timer: Option<u16>) {
     let port = pm_timer.expect("test machines have this timer");
-    let before = TICKS.load(Ordering::Relaxed);
+    let ticks = || processors::this().ticks.load(Ordering::Relaxed);
+    let before = (ticks(), milliseconds());
     wait_pm_timer(port, PM_TIMER_SPEED as u32).expect("the timer runs");
-    let ticks = TICKS.load(Ordering::Relaxed) - before;
+    let (ticks, time) = (ticks() - before.0, milliseconds() - before.1);
     assert!(
         ticks.abs_diff(TICKS_PER_SECOND) <= 2,
         "expected {TICKS_PER_SECOND} ticks in a second, but got {ticks}"
     );
+    assert!((1000..1020).contains(&time), "a second took {time} ms");
 
     let before = microseconds();
     wait_pm_timer(port, PM_TIMER_SPEED as u32 / 500).expect("the timer runs");
@@ -136,17 +183,9 @@ pub fn self_test(pm_timer: Option<u16>) {
         assert!(now >= last, "{now} came after {last}");
         last = now;
     }
-
-    // The count starts over in this time, but nobody counts the tick.
-    super::disable_interrupts();
-    let start = last;
-    for _ in 0..24 {
-        wait_pm_timer(port, PM_TIMER_SPEED as u32 / 2000).expect("the timer runs");
-        let now = microseconds();
-        assert!(now >= last, "{now} came after {last}");
-        last = now;
-    }
-    // SAFETY: they were on before.
-    unsafe { interrupts::enable() };
-    assert!(last - start > 9000, "12 ms took {} us", last - start);
+    let start = microseconds();
+    wait_exactly(5000);
+    let passed = microseconds() - start;
+    assert!((5000..7000).contains(&passed), "5 ms took {passed} us");
+    assert!(!wait_until(100, || false) && wait_until(100, || true));
 }

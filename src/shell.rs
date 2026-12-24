@@ -5,6 +5,7 @@ use crate::boot::acpi::Hardware;
 use crate::boot::firmware::{self, Location};
 use crate::boot::smbios::Device;
 use crate::boot::uefi::BootInfo;
+use crate::cpu::processors;
 use crate::input::keyboard::{self, Key};
 use crate::memory::frames::FRAME_SIZE;
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
     unofs::{self, Path},
 };
 use core::fmt;
+use core::net::Ipv4Addr;
 
 /// Has commands to run at the start. The one on the unoKernel partition counts
 /// before the one on the disk that the kernel starts from.
@@ -39,7 +41,7 @@ struct Command {
     run: fn(&System, &str),
 }
 
-const COMMANDS: [Command; 31] = [
+const COMMANDS: [Command; 32] = [
     Command {
         name: "help",
         argument: "",
@@ -165,6 +167,12 @@ const COMMANDS: [Command; 31] = [
         argument: "",
         description: "show network cards and addresses",
         run: |_, _| network::print_all(),
+    },
+    Command {
+        name: "lookup",
+        argument: "{name}",
+        description: "find the address of a name",
+        run: |_, name| look_up(name),
     },
     Command {
         name: "ping",
@@ -436,7 +444,11 @@ fn start_program(line: &str) {
 fn list_tasks() {
     for task in task::describe_all().into_iter().flatten() {
         let kind = if task.is_program { "program" } else { "kernel" };
-        println!("  {:<5}{kind:<9}{:<9}{}", task.id, task.state, task.name);
+        print!("  {:<5}{kind:<9}{:<9}{}", task.id, task.state, task.name);
+        match task.processor {
+            Some(processor) if processors::count() > 1 => println!(" (on thread {processor})"),
+            _ => println!(),
+        }
     }
 }
 
@@ -632,6 +644,33 @@ fn change_volume(volume: &str) {
     }
 }
 
+fn look_up(name: &str) {
+    if name.is_empty() {
+        println!("which name? for example \"lookup example.com\"");
+        return;
+    }
+    let start = cpu::timer::microseconds();
+    if let Some(address) = address_of(name) {
+        let time = cpu::timer::microseconds() - start;
+        println!(
+            "{name} has the address {address}, found in {}.{:03} ms",
+            time / 1000,
+            time % 1000
+        );
+    }
+}
+
+/// Finds the address of a name, or says why that does not work.
+fn address_of(name: &str) -> Option<Ipv4Addr> {
+    match network::look_up(name) {
+        Ok(address) => return Some(address),
+        Err(Error::NotFound) => println!("there is no \"{name}\""),
+        Err(Error::DeviceFailed) => println!("the name server cannot find \"{name}\""),
+        Err(error) => println!("cannot find \"{name}\": {error}"),
+    }
+    None
+}
+
 fn ping(name: &str) {
     const ROUNDS: usize = 4;
     const TIMEOUT: u64 = 2000;
@@ -640,12 +679,8 @@ fn ping(name: &str) {
         println!("which address? try \"network\" for the one of the router");
         return;
     }
-    let address = match network::look_up(name) {
-        Ok(address) => address,
-        Err(error) => {
-            println!("cannot find \"{name}\": {error}");
-            return;
-        }
+    let Some(address) = address_of(name) else {
+        return;
     };
     for round in 0..ROUNDS {
         if round > 0 {
@@ -691,7 +726,11 @@ fn system_information(system: &System) {
         _ => println!("  device     unknown"),
     }
     println!("  processor  {}", cpu::name());
-    println!("  threads    {}, of which 1 in use", hardware.processors);
+    println!(
+        "  threads    {}, of which {} in use",
+        hardware.processors.count,
+        processors::count()
+    );
     println!("  memory     {}", Memory::now());
     match info.framebuffer {
         Some(screen) => println!("  screen     {}x{}", screen.width, screen.height),
@@ -919,6 +958,9 @@ pub fn self_test(system: &System) {
         "network",
         "ping",
         "ping 10.0.2.2",
+        "lookup",
+        "lookup localhost",
+        "lookup not a name",
         "autostart",
     ] {
         execute(system, line);

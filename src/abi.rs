@@ -27,7 +27,8 @@ pub const TIME: u64 = 5;
 /// Waits. Takes a number of milliseconds.
 pub const SLEEP: u64 = 6;
 /// Adds memory, filled with zeros. Takes a number of pages, and returns the
-/// address of the first one. The memory is the program's until it ends.
+/// address of the first one. The memory is the program's until it ends, or until
+/// it uses `RELEASE`.
 pub const ALLOCATE: u64 = 7;
 /// Starts another program. Takes the address and length of its name, then of an
 /// argument to give to it. Returns a number for the new program.
@@ -95,6 +96,51 @@ pub const OWN_ADDRESS: u64 = 30;
 /// Changes how loud sound is. Takes a number up to 100, or `FOREVER` to leave it
 /// as it is. Returns the volume.
 pub const VOLUME: u64 = 31;
+/// Gives back pages from `ALLOCATE`. Takes the address of the first one, and how
+/// many. They do not have to be all pages of one call.
+pub const RELEASE: u64 = 32;
+/// Takes 0 to get the size of the device's memory, or 1 to get how much of that
+/// is free. Both are in bytes.
+pub const MEMORY: u64 = 33;
+
+/// Asks another device for a connection. Takes its address, a port, and the
+/// longest time to wait in milliseconds. Returns a number for the connection.
+pub const CONNECT: u64 = 34;
+/// Lets other devices ask for connections. Takes a port, and returns a number
+/// for `ACCEPT`.
+pub const LISTEN: u64 = 35;
+/// Waits for another device to ask. Takes the number from `LISTEN`, and the
+/// longest time to wait in milliseconds, or `FOREVER`. Returns a number for the
+/// connection.
+pub const ACCEPT: u64 = 36;
+/// Sends data over a connection. Takes the number of the connection, and the
+/// address and length of the data. Returns how much of it is on its way, which
+/// can be less than all of it. The rest has to be sent with another call.
+pub const SEND: u64 = 37;
+/// Waits for data from a connection. Takes its number, the address and length of
+/// a buffer, and the longest time to wait in milliseconds, or `FOREVER`. Returns
+/// how much there was, where 0 means that the other end is done.
+pub const RECEIVE: u64 = 38;
+/// Ends a connection, stops listening, or closes a port for messages. Takes the
+/// number. Whatever was sent before still arrives. This happens by itself when a
+/// program ends.
+pub const CLOSE: u64 = 39;
+/// Returns the address at the other end of a connection, times 65536, plus the
+/// port there. Takes the number of the connection.
+pub const OTHER_END: u64 = 40;
+/// Opens a port for messages, which are sent with the protocol UDP. Takes the
+/// port, or 0 for any. Returns a number for it, times 65536, plus the port.
+pub const OPEN_PORT: u64 = 41;
+/// Sends a message, which may get lost. Takes the number from `OPEN_PORT`, an
+/// address and port like those from `OTHER_END`, and the address and length of up
+/// to `MAX_MESSAGE` bytes.
+pub const SEND_MESSAGE: u64 = 42;
+/// Waits for a message. Takes the same as `RECEIVE`. Returns the length of the
+/// message times 2 to the power of 48, plus where it came from, like `OTHER_END`.
+pub const RECEIVE_MESSAGE: u64 = 43;
+
+/// The most that fits into a message.
+pub const MAX_MESSAGE: usize = 1472;
 
 /// The offset where a file ends.
 pub const END: u64 = u64::MAX;
@@ -231,6 +277,12 @@ pub enum Error {
     Damaged = -20,
     /// The partition has something else on it than files from unoKernel.
     NotFormatted = -21,
+    /// The other device does not want this connection.
+    Refused = -22,
+    /// The connection does not exist any more.
+    Disconnected = -23,
+    /// Another program has this port.
+    AlreadyInUse = -24,
 }
 
 impl Error {
@@ -257,14 +309,17 @@ impl Error {
             -19 => Self::BadName,
             -20 => Self::Damaged,
             -21 => Self::NotFormatted,
+            -22 => Self::Refused,
+            -23 => Self::Disconnected,
+            -24 => Self::AlreadyInUse,
             _ => Self::UnknownCall,
         }
     }
 }
 
-impl core::fmt::Display for Error {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        f.write_str(match self {
+impl Error {
+    pub fn message(&self) -> &'static str {
+        match self {
             Self::UnknownCall => "the kernel cannot do this",
             Self::BadAddress => "the memory does not belong to the program",
             Self::BadArgument => "this makes no sense",
@@ -286,7 +341,16 @@ impl core::fmt::Display for Error {
             Self::BadName => "the path cannot be used for this",
             Self::Damaged => "the disk is damaged there",
             Self::NotFormatted => "the partition has something else on it",
-        })
+            Self::Refused => "the other device refuses",
+            Self::Disconnected => "the connection is broken",
+            Self::AlreadyInUse => "something else uses this already",
+        }
+    }
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        f.write_str(self.message())
     }
 }
 

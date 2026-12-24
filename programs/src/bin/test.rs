@@ -4,15 +4,20 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use core::arch::asm;
 use core::hint::black_box;
 use core::sync::atomic::AtomicU64;
 use uno::files::{self, MAX_PATH};
 use uno::mouse::{self, Mouse};
-use uno::network::{self, Ipv4Addr};
+use uno::network::{self, Connection, Ipv4Addr, Listener, Port};
 use uno::{Ending, Error, PAGE_SIZE, Program, abi, call, sound};
 
 uno::program!(main);
+
+#[global_allocator]
+static HEAP: uno::Heap = uno::Heap::new();
 
 static DATA: AtomicU64 = AtomicU64::new(0xC3C3_C3C3_C3C3_C3C3); // "return"
 static TEXTS: [&str; 2] = ["these need", "relocations"];
@@ -80,6 +85,7 @@ fn test_everything() {
     assert_eq!(black_box(&TEXTS).join(), "these need relocations".len());
     test_registers();
     test_memory();
+    test_heap();
     test_bad_arguments();
     test_programs();
     test_files();
@@ -156,6 +162,69 @@ fn test_memory() {
     assert_eq!(result, Err(Error::BadArgument));
     let result = try_call(abi::ALLOCATE, [1 << 25, 0, 0, 0]);
     assert_eq!(result, Err(Error::OutOfMemory));
+
+    let (total, free) = uno::memory();
+    assert!(0 < free && free < total);
+    let start = second.as_ptr() as u64;
+    let release = |address, pages| try_call(abi::RELEASE, [address, pages, 0, 0]);
+    for (address, pages, error) in [
+        (start, 0, Error::BadArgument),
+        (start + 8, 1, Error::BadArgument),
+        (start, u64::MAX, Error::BadArgument),
+        (start, 2, Error::BadAddress),
+        ((start & !0xFFFF_FFFF) - 4096, 1, Error::BadAddress),
+        (0x10_0000, 1, Error::BadAddress),
+        (main as *const () as u64 & !0xFFF, 1, Error::BadAddress),
+    ] {
+        assert_eq!(release(address, pages), Err(error), "{address:#x} {pages}");
+    }
+    assert_eq!(release(start, 1), Ok(0));
+    assert_eq!(release(start, 1), Err(Error::BadAddress));
+    let result = try_call(abi::WRITE, [start, 8, 0, 0]);
+    assert_eq!(result, Err(Error::BadAddress));
+    // The same address, but not the same memory.
+    let third = uno::allocate(1).expect("there is memory");
+    assert_eq!(third.as_ptr() as u64, start);
+    assert!(third.iter().all(|&byte| byte == 0));
+    assert!(first.iter().all(|&byte| byte == 1));
+}
+
+fn test_heap() {
+    use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
+
+    let (_, before) = uno::memory();
+    for _ in 0..3 {
+        let mut numbers = Vec::new();
+        for i in 0..100_000u64 {
+            numbers.push(i);
+        }
+        assert_eq!(numbers.iter().sum::<u64>(), 4_999_950_000);
+        let mut names = BTreeMap::new();
+        for i in 0..500 {
+            names.insert(alloc::format!("name {i}"), Box::new(i));
+        }
+        for i in (0..500).step_by(2) {
+            assert_eq!(names.remove(&alloc::format!("name {i}")), Some(Box::new(i)));
+        }
+        assert_eq!(names.len(), 250);
+        assert_eq!(names.values().map(|value| **value).sum::<i32>(), 62_500);
+        let text: String = names.into_keys().collect();
+        assert!(text.starts_with("name 1name 101name 103"));
+    }
+    // Big parts go back to the kernel, and small ones get used again.
+    let (_, after) = uno::memory();
+    assert!(
+        before.saturating_sub(after) < 1 << 20,
+        "{before} became {after}"
+    );
+
+    #[repr(align(1024))]
+    struct Aligned([u8; 100]);
+    let aligned = [0; 5].map(|_: i32| Box::new(Aligned([7; 100])));
+    for value in &aligned {
+        assert!((&raw const **value as usize).is_multiple_of(1024));
+        assert_eq!(value.0, [7; 100]);
+    }
 }
 
 fn test_bad_arguments() {
@@ -235,7 +304,7 @@ fn test_bad_arguments() {
     assert_eq!(result, Err(Error::BadArgument));
     let result = try_call(abi::START, [data, 1 << 40, data, 0]);
     assert_eq!(result, Err(Error::BadArgument));
-    for number in [11, 12, 13, 32, 1000, u64::MAX] {
+    for number in [11, 12, 13, 999, 1000, u64::MAX] {
         assert_eq!(try_call(number, [0; 4]), Err(Error::UnknownCall));
     }
 }
@@ -337,5 +406,78 @@ fn test_devices() {
     let result = network::ping(Ipv4Addr::UNSPECIFIED, 0);
     assert_eq!(result, Err(Error::BadArgument));
     let result = try_call(abi::PING, [1 << 32, 0, 0, 0]);
+    assert_eq!(result, Err(Error::BadArgument));
+    test_connections();
+    test_messages();
+}
+
+/// Talks to itself, once with the address that never leaves a device, and once
+/// with the one from the network.
+fn test_connections() {
+    let own = network::own_address().expect("there is a network");
+    let nobody = Connection::new((Ipv4Addr::LOCALHOST, 81), 1000);
+    assert_eq!(nobody, Err(Error::Refused));
+    let listener = Listener::new(80).expect("the port is free");
+    assert_eq!(Listener::new(80), Err(Error::AlreadyInUse));
+    assert_eq!(listener.accept(20), Err(Error::TimedOut));
+
+    for address in [Ipv4Addr::LOCALHOST, own] {
+        let one = Connection::new((address, 80), 1000).expect("someone listens");
+        let two = listener.accept(1000).expect("someone connected");
+        assert_eq!(two.other_end().map(|(from, _)| from), Ok(address));
+        assert_eq!(one.other_end(), Ok((address, 80)));
+        let mut buffer = [0; 3000];
+        assert_eq!(two.receive(&mut buffer, 20), Err(Error::TimedOut));
+
+        // More than fits into the memory for one connection.
+        const SIZE: usize = 200_000;
+        let byte = |place: usize| (place % 251) as u8;
+        let (mut sent, mut received) = (0, 0);
+        while received < SIZE {
+            let count = (SIZE - sent).min(buffer.len());
+            let data: [u8; 3000] = core::array::from_fn(|i| byte(sent + i));
+            one.send(&data[..count]).expect("there is room");
+            sent += count;
+            let count = two.receive(&mut buffer, 5000).expect("data comes in");
+            for (i, &value) in buffer[..count].iter().enumerate() {
+                assert_eq!(value, byte(received + i));
+            }
+            received += count;
+        }
+        // One end can be done before the other one.
+        two.send(b"thanks").expect("it is open");
+        drop(two);
+        assert_eq!(one.receive(&mut buffer, 1000), Ok(6));
+        assert_eq!(&buffer[..6], b"thanks");
+        assert_eq!(one.receive(&mut buffer, 1000), Ok(0));
+    }
+    // There are more of these than places for connections.
+    for _ in 0..100 {
+        let one = Connection::new((own, 80), 1000).expect("someone listens");
+        drop(listener.accept(1000).expect("someone connected"));
+        assert_eq!(one.receive(&mut [0; 1], 1000), Ok(0));
+    }
+
+    for call in [abi::SEND, abi::RECEIVE, abi::CLOSE, abi::ACCEPT] {
+        let result = try_call(call, [999_999, 0, 0, 0]);
+        assert_eq!(result, Err(Error::BadArgument));
+    }
+}
+
+fn test_messages() {
+    let one = Port::new(0).expect("one is free");
+    let two = Port::new(5000).expect("it is free");
+    assert_eq!(Port::new(5000), Err(Error::AlreadyInUse));
+    let mut buffer = [0; 5];
+    let to = (Ipv4Addr::LOCALHOST, two.number());
+    one.send(to, b"hi").expect("it fits");
+    one.send(to, b"too long").expect("it fits");
+    let from = (Ipv4Addr::LOCALHOST, one.number());
+    assert_eq!(two.receive(&mut buffer, 1000), Ok((2, from)));
+    assert_eq!(&buffer[..2], b"hi");
+    assert_eq!(two.receive(&mut buffer, 1000), Ok((5, from)));
+    assert_eq!(&buffer, b"too l");
+    assert_eq!(two.receive(&mut buffer, 20), Err(Error::TimedOut));
+    let result = one.send(to, &[0; abi::MAX_MESSAGE + 1]);
     assert_eq!(result, Err(Error::BadArgument));
 }

@@ -11,6 +11,7 @@ pub const ARP: u16 = 0x0806;
 
 // What is in an IPv4 packet.
 pub const ICMP: u8 = 1;
+pub const TCP: u8 = 6;
 pub const UDP: u8 = 17;
 
 const ETHERNET_HEADER: usize = 14;
@@ -123,7 +124,18 @@ impl Packet {
         // Zero would mean that there is no checksum.
         let sum = if sum == 0 { u16::MAX } else { sum };
         header[6..8].copy_from_slice(&sum.to_be_bytes());
-        let mut packet = Self::ip(from, to, UDP, &header);
+        Self::ip_with_header(from, to, UDP, &header, content)
+    }
+
+    /// The same as `ip`, for content that comes in two parts.
+    pub fn ip_with_header(
+        from: (HardwareAddress, Ipv4Addr),
+        to: Ipv4Addr,
+        protocol: u8,
+        header: &[u8],
+        content: &[u8],
+    ) -> Self {
+        let mut packet = Self::ip(from, to, protocol, header);
         packet.add(content);
         packet.fix_ip_length();
         packet

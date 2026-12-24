@@ -1,8 +1,9 @@
 //! Network cards. What goes through them is up to `crate::network`.
 
 mod intel;
+mod realtek;
 
-use crate::drivers::pci;
+use crate::drivers::pci::{self, SharedPage};
 use crate::drivers::usb::network as usb;
 use crate::util::text::Text;
 
@@ -30,6 +31,7 @@ trait Driver {
 )]
 pub enum Card {
     Intel(intel::Card),
+    Realtek(realtek::Card),
     Usb(usb::Properties),
 }
 
@@ -37,6 +39,7 @@ impl Card {
     fn driver(&self) -> &dyn Driver {
         match self {
             Self::Intel(card) => card,
+            Self::Realtek(card) => card,
             Self::Usb(adapter) => adapter,
         }
     }
@@ -44,6 +47,7 @@ impl Card {
     fn driver_mut(&mut self) -> &mut dyn Driver {
         match self {
             Self::Intel(card) => card,
+            Self::Realtek(card) => card,
             Self::Usb(adapter) => adapter,
         }
     }
@@ -69,7 +73,16 @@ impl Card {
     }
 }
 
-const MAX_CARDS: usize = 4;
+/// Memory for packets.
+fn new_pages<const N: usize>(long_addresses: bool) -> Result<[SharedPage; N], &'static str> {
+    let mut pages = [const { None }; N];
+    for page in &mut pages {
+        *page = Some(SharedPage::new(long_addresses)?);
+    }
+    Ok(pages.map(|page| page.expect("all of them were just filled")))
+}
+
+const MAX_CARDS: usize = 8;
 
 /// All cards. The built-in ones stay, and adapters come and go.
 pub struct Cards([Option<Card>; MAX_CARDS]);
@@ -83,10 +96,19 @@ impl Cards {
     /// Must be called once, with tasks and the timer running.
     pub unsafe fn find(mut report: impl FnMut(&'static str)) -> Self {
         let mut cards = Self::NONE;
-        for device in pci::devices().filter(intel::is_supported) {
-            // SAFETY: only this driver uses these devices.
-            match unsafe { intel::Card::open(&device) } {
-                Ok(card) => cards.add(Card::Intel(card)),
+        for device in pci::devices() {
+            // SAFETY: at most one of the drivers uses a device.
+            let card = unsafe {
+                if intel::is_supported(&device) {
+                    intel::Card::open(&device).map(Card::Intel)
+                } else if realtek::is_supported(&device) {
+                    realtek::Card::open(&device).map(Card::Realtek)
+                } else {
+                    continue;
+                }
+            };
+            match card {
+                Ok(card) => cards.add(card),
                 Err(problem) => report(problem),
             }
         }

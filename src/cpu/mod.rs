@@ -6,6 +6,7 @@ mod image;
 pub mod interrupts;
 pub mod paging;
 pub mod port;
+pub mod processors;
 mod registers;
 mod segments;
 pub mod timer;
@@ -42,7 +43,7 @@ fn top_of<const N: usize>(stack: &'static BootCell<Stack<N>>) -> u64 {
 }
 
 /// How many tasks there can be at once, counting the kernel's own.
-pub const MAX_TASKS: usize = 16;
+pub const MAX_TASKS: usize = 64;
 
 type TaskStack = Stack<{ 64 * 1024 }>;
 
@@ -65,12 +66,10 @@ pub fn task_stack_top(task: usize) -> u64 {
 
 /// The name and guard page of every stack.
 fn guard_pages() -> impl Iterator<Item = (&'static str, u64)> {
-    [
-        ("kernel stack", KERNEL_STACK.as_ptr() as u64),
-        ("critical stack", segments::critical_guard_page()),
-    ]
-    .into_iter()
-    .chain(task_stacks().map(|stack| ("stack of a task", stack)))
+    core::iter::once(("kernel stack", KERNEL_STACK.as_ptr() as u64))
+        .chain(segments::critical_guard_pages().map(|stack| ("critical stack", stack)))
+        .chain(task_stacks().map(|stack| ("stack of a task", stack)))
+        .chain(processors::idle_guard_pages().map(|stack| ("idle stack", stack)))
 }
 
 /// Leaves the firmware's stack for good and calls `entry` on the kernel's own.
@@ -100,7 +99,7 @@ pub unsafe fn init() {
     // place, so have ours ready to load straight after.
     unsafe {
         exceptions::prepare();
-        segments::init();
+        segments::init(0);
         exceptions::load();
     }
 }
@@ -117,6 +116,30 @@ pub fn name() -> Text {
             .flat_map(u32::to_le_bytes)
     });
     Text::new(bytes.take_while(|&byte| byte != 0).map(char::from))
+}
+
+/// A number that nobody can guess, if the processor can make those.
+pub fn random_number() -> Option<u64> {
+    const CAN_MAKE_THEM: u32 = 1 << 30;
+    const TRIES: u32 = 10;
+
+    if __cpuid(1).ecx & CAN_MAKE_THEM == 0 {
+        return None;
+    }
+    (0..TRIES).find_map(|_| {
+        let (number, is_ready): (u64, u8);
+        // SAFETY: the processor has this instruction, which only changes these.
+        unsafe {
+            asm!(
+                "rdrand {number}",
+                "setc {is_ready}",
+                number = out(reg) number,
+                is_ready = out(reg_byte) is_ready,
+                options(nomem, nostack)
+            );
+        }
+        (is_ready != 0).then_some(number)
+    })
 }
 
 /// Makes sure that earlier writes reach the screen, and do not wait for more.

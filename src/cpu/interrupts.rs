@@ -4,9 +4,10 @@
 //! I/O APICs take the signals from devices and pass them on.
 //!
 //! Handlers can run in between any two instructions of the kernel, so they must
-//! not wait for a lock. They only leave a note for the main loop.
+//! not wait for a lock. They only leave a note for a task. They also run while
+//! another processor runs the kernel.
 
-use super::{paging, port, registers};
+use super::{context, paging, port, processors, registers};
 use crate::boot::acpi::{Hardware, IoApic, Line};
 use crate::memory::frames::FrameAllocator;
 use core::arch::asm;
@@ -17,6 +18,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub const TIMER: usize = 0x20;
 pub const KEYBOARD: usize = 0x21;
 pub const MOUSE: usize = 0x22;
+/// From another processor, which has work for this one.
+pub const WAKE: usize = 0x23;
 const APIC_ERROR: usize = 0xFE;
 /// Sent when an interrupt goes away before the CPU could take it.
 pub const SPURIOUS: usize = 0xFF;
@@ -30,6 +33,8 @@ const ID: u32 = 0x20;
 const TASK_PRIORITY: u32 = 0x80;
 const END_OF_INTERRUPT: u32 = 0xB0;
 const SPURIOUS_VECTOR: u32 = 0xF0;
+const COMMAND: u32 = 0x300;
+const COMMAND_TARGET: u32 = 0x310;
 pub const TIMER_VECTOR: u32 = 0x320;
 const OLD_CONTROLLER_VECTOR: u32 = 0x350;
 const ERROR_VECTOR: u32 = 0x370;
@@ -77,8 +82,13 @@ pub fn handle(vector: usize) {
     match vector {
         TIMER => {
             super::timer::tick();
-            crate::console::log::move_bar(super::timer::milliseconds());
+            // One is enough for this.
+            if processors::index() == 0 {
+                crate::console::log::move_bar(super::timer::milliseconds());
+            }
         }
+        // Its only purpose is to end the sleep.
+        WAKE => {}
         KEYBOARD | MOUSE => crate::drivers::ps2::on_interrupt(),
         // This one must not be answered.
         SPURIOUS => return,
@@ -100,7 +110,8 @@ pub unsafe fn init(hardware: &Hardware, frames: &mut FrameAllocator) -> Result<(
     // SAFETY: the caller promises that these devices exist and are ours.
     unsafe {
         silence_old_controller();
-        init_local_apic(frames)?;
+        map_local_apic(frames)?;
+        start_here();
         for io_apic in hardware.io_apics.iter().flatten() {
             paging::map_device(io_apic.address, 0x20, frames)
                 .map_err(|_| "could not map an I/O APIC")?;
@@ -142,24 +153,41 @@ unsafe fn silence_old_controller() {
     }
 }
 
+/// Finds out how to reach the local APIC. That is the same on every processor,
+/// but each of them reaches its own.
+///
 /// # Safety
 /// The same as for `init`.
-unsafe fn init_local_apic(frames: &mut FrameAllocator) -> Result<(), &'static str> {
+unsafe fn map_local_apic(frames: &mut FrameAllocator) -> Result<(), &'static str> {
     let features = __cpuid(1);
     if features.edx & 1 << 9 == 0 {
         return Err("this CPU has no local APIC");
     }
-    // SAFETY: the CPU has a local APIC, so it has this register. Modes have to
-    // be turned on one after the other.
+    if features.ecx & 1 << 21 != 0 {
+        return Ok(());
+    }
+    // SAFETY: the CPU has a local APIC, so it has this register, which says where
+    // the others are.
+    unsafe {
+        let base = registers::read(APIC_BASE) & 0x000F_FFFF_FFFF_F000;
+        paging::map_device(base, 0x1000, frames).map_err(|_| "could not map the local APIC")?;
+        LOCAL_APIC.store(base, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Turns on the local APIC of this processor.
+///
+/// # Safety
+/// Interrupts must be off, and `map_local_apic` must have succeeded.
+pub unsafe fn start_here() {
+    // SAFETY: the caller promises that there is one. Modes have to be turned on
+    // one after the other.
     unsafe {
         let state = registers::read(APIC_BASE) | APIC_ENABLED;
         registers::write(APIC_BASE, state);
-        if features.ecx & 1 << 21 != 0 {
+        if !is_in_memory() {
             registers::write(APIC_BASE, state | X2APIC_ENABLED);
-        } else {
-            let base = state & 0x000F_FFFF_FFFF_F000;
-            paging::map_device(base, 0x1000, frames).map_err(|_| "could not map the local APIC")?;
-            LOCAL_APIC.store(base, Ordering::Relaxed);
         }
 
         write_apic(TASK_PRIORITY, 0); // accept everything
@@ -168,7 +196,78 @@ unsafe fn init_local_apic(frames: &mut FrameAllocator) -> Result<(), &'static st
         write_apic(ERROR_VECTOR, APIC_ERROR as u32);
         write_apic(SPURIOUS_VECTOR, 1 << 8 | SPURIOUS as u32); // bit 8: on
     }
-    Ok(())
+}
+
+fn is_in_memory() -> bool {
+    LOCAL_APIC.load(Ordering::Relaxed) != 0
+}
+
+/// The number of this processor, as the interrupt controllers know it.
+///
+/// # Safety
+/// `init` must have found the local APIC.
+pub unsafe fn own_id() -> u32 {
+    let id = unsafe { read_apic(ID) };
+    if is_in_memory() { id >> 24 } else { id }
+}
+
+/// What processors can send to each other.
+#[derive(Clone, Copy)]
+pub enum Interrupt {
+    Wake,
+    /// Makes the other one wait for `Start`.
+    Reset,
+    /// Lets it run the code in a page below 1 MiB.
+    Start(u8),
+}
+
+const ASSERT: u32 = 1 << 14;
+
+/// # Safety
+/// `init` must have succeeded. `Reset` and `Start` must be for a processor that
+/// is not in use, and the page must have code for it.
+pub unsafe fn send(id: u32, interrupt: Interrupt) {
+    let command = match interrupt {
+        Interrupt::Wake => WAKE as u32,
+        Interrupt::Reset => 0b101 << 8,
+        Interrupt::Start(page) => 0b110 << 8 | u32::from(page),
+    };
+    // SAFETY: the caller promises that this is fine.
+    unsafe { send_command(id, command | ASSERT) };
+}
+
+/// Interrupts all other processors in a way that they cannot refuse. During a
+/// panic, that stops them.
+///
+/// # Safety
+/// `init` must have succeeded.
+pub unsafe fn stop_others() {
+    const TO_OTHERS: u32 = 0b11 << 18;
+    const NON_MASKABLE: u32 = 0b100 << 8;
+    // SAFETY: the caller promises that everything is set up.
+    unsafe { send_command(0, TO_OTHERS | NON_MASKABLE | ASSERT) };
+}
+
+/// # Safety
+/// `init` must have succeeded, and the command must make sense.
+unsafe fn send_command(id: u32, command: u32) {
+    const IS_BUSY: u32 = 1 << 12;
+    // An interrupt handler could send one too, between the two steps.
+    context::without_interrupts(|| unsafe {
+        if is_in_memory() {
+            write_apic(COMMAND_TARGET, id << 24);
+            write_apic(COMMAND, command);
+            while read_apic(COMMAND) & IS_BUSY != 0 {
+                core::hint::spin_loop();
+            }
+        } else {
+            // What was written to memory before has to be there for the other
+            // one. Writing this register does not wait for that by itself.
+            asm!("mfence", "lfence", options(nostack, preserves_flags));
+            let register = 0x800 + COMMAND / 16;
+            registers::write(register, u64::from(id) << 32 | u64::from(command));
+        }
+    });
 }
 
 impl IoApic {
@@ -199,7 +298,7 @@ impl IoApic {
     }
 }
 
-/// Lets a device interrupt this CPU.
+/// Lets a device interrupt this processor.
 ///
 /// # Safety
 /// `init` must have succeeded with the same `hardware`.
@@ -216,9 +315,7 @@ pub unsafe fn connect(hardware: &Hardware, line: Line, vector: usize) -> Result<
             })
             .ok_or("no I/O APIC has this interrupt line")?;
 
-        let id = read_apic(ID);
-        let in_memory = LOCAL_APIC.load(Ordering::Relaxed) != 0;
-        let id = if in_memory { id >> 24 } else { id };
+        let id = own_id();
         if id > 0xFF {
             return Err("the number of this CPU is too high for an I/O APIC");
         }

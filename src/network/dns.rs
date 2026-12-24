@@ -1,7 +1,8 @@
 //! Finds out the address that belongs to a name, with the protocol DNS.
 
-use super::packet::{address_at, u16_at};
+use super::packet::{address_at, u16_at, u32_at};
 use crate::abi::Error;
+use crate::util::sync::SpinLock;
 use core::net::Ipv4Addr;
 
 pub const PORT: u16 = 53;
@@ -52,6 +53,10 @@ impl Question {
         self.length += data.len();
     }
 
+    fn has_same_name(&self, other: &Self) -> bool {
+        self.as_slice()[HEADER..].eq_ignore_ascii_case(&other.as_slice()[HEADER..])
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.length]
     }
@@ -69,8 +74,52 @@ fn skip_name(data: &[u8], mut offset: usize) -> Option<usize> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub address: Ipv4Addr,
+    /// How long it stays right, in seconds.
+    pub time: u32,
+}
+
+/// Answers from before. Asking again would only take time.
+pub struct Cache([Option<Known>; 32]);
+
+struct Known {
+    question: Question,
+    address: Ipv4Addr,
+    until: u64,
+}
+
+impl Cache {
+    pub const EMPTY: Self = Self([const { None }; 32]);
+
+    pub fn find(&self, question: &Question, now: u64) -> Option<Ipv4Addr> {
+        self.0
+            .iter()
+            .flatten()
+            .find(|known| now < known.until && known.question.has_same_name(question))
+            .map(|known| known.address)
+    }
+
+    /// Remembers an answer instead of the one that is too old first.
+    pub fn add(&mut self, question: Question, answer: Answer, now: u64) {
+        const LONGEST: u32 = 24 * 60 * 60;
+        let places = self.0.iter_mut();
+        let place = places.min_by_key(|place| match place {
+            Some(known) if known.question.has_same_name(&question) => 0,
+            Some(known) => known.until.max(1),
+            None => 1,
+        });
+        *place.expect("there are places") = Some(Known {
+            question,
+            address: answer.address,
+            until: now + u64::from(answer.time.min(LONGEST)) * 1000,
+        });
+    }
+}
+
 /// Reads an answer. Returns nothing if it is not for this question.
-pub fn parse(data: &[u8], question: &[u8]) -> Option<Result<Ipv4Addr, Error>> {
+pub fn parse(data: &[u8], question: &[u8]) -> Option<Result<Answer, Error>> {
     const IS_ANSWER: u8 = 0x80;
     const NO_SUCH_NAME: u8 = 3;
 
@@ -87,12 +136,17 @@ pub fn parse(data: &[u8], question: &[u8]) -> Option<Result<Ipv4Addr, Error>> {
         _ => return Some(Err(Error::DeviceFailed)),
     }
     let mut offset = question.len();
+    let mut time = u32::MAX;
     for _ in 0..u16_at(data, 6)? {
         offset = skip_name(data, offset)?;
         let length = usize::from(u16_at(data, offset + 8)?);
+        time = time.min(u32_at(data, offset + 4)?);
         // Other answers say what the name is short for, and come before this.
         if data.get(offset..offset + 4)? == QUESTION && length == 4 {
-            return address_at(data, offset + 10).map(Ok);
+            return Some(Ok(Answer {
+                address: address_at(data, offset + 10)?,
+                time,
+            }));
         }
         offset += 10 + length;
     }
@@ -119,7 +173,8 @@ pub fn self_test() {
     let end = question.len() + answers.len();
     data[question.len()..end].copy_from_slice(&answers);
     let address = Ipv4Addr::new(1, 2, 3, 4);
-    assert_eq!(parse(&data[..end], question), Some(Ok(address)));
+    let answer = Answer { address, time: 9 };
+    assert_eq!(parse(&data[..end], question), Some(Ok(answer)));
     for length in 0..end {
         assert_eq!(parse(&data[..length], question), None, "{length}");
     }
@@ -128,4 +183,24 @@ pub fn self_test() {
     assert_eq!(parse(&data[..end], question), missing);
     data[0] = 0;
     assert_eq!(parse(&data[..end], question), None);
+
+    // This is too big for a stack.
+    static CACHE: SpinLock<Cache> = SpinLock::new(Cache::EMPTY);
+    let mut cache = CACHE.lock();
+    let ask = |name: &str| Question::new(name).expect("it is fine");
+    let answer = Answer { address, time: 5 };
+    cache.add(ask("a.example"), answer, 1000);
+    cache.add(ask("b.example"), Answer { time: 9, ..answer }, 1000);
+    assert_eq!(cache.find(&ask("A.Example"), 5999), Some(address));
+    assert_eq!(cache.find(&ask("a.example"), 6000), None);
+    assert_eq!(cache.find(&ask("example"), 1000), None);
+    for i in 0..31 {
+        let name = [b'c', b'a' + i % 26, b'a' + i / 26];
+        let name = str::from_utf8(&name).expect("it is ASCII");
+        let question = Question::new(name).expect("it is fine");
+        cache.add(question, Answer { time: 60, ..answer }, 2000);
+    }
+    // The one that was the first to become too old is gone.
+    assert_eq!(cache.find(&ask("a.example"), 2000), None);
+    assert_eq!(cache.find(&ask("b.example"), 2000), Some(address));
 }

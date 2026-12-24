@@ -176,7 +176,8 @@ impl Volume {
         self.number = header.number;
         self.top = header.top;
         self.saved_top = header.top;
-        self.blocks.reset(header.blocks);
+        // An older kernel could not use all of a big partition.
+        self.blocks.reset(usable_blocks(storage));
         Ok(true)
     }
 
@@ -273,8 +274,7 @@ impl Volume {
             return Err(Error::Full);
         }
         self.loaded = [0; _];
-        self.blocks
-            .reset(storage.blocks().min(MAX_BLOCKS.into()) as u32);
+        self.blocks.reset(usable_blocks(storage));
         self.top = Entry::new(Kind::Folder);
         self.saved_top = self.top;
         self.number = 1;
@@ -795,6 +795,10 @@ impl Volume {
         assert_eq!(self.state, State::Ready);
         assert_eq!(self.blocks.free(), free, "blocks were lost");
     }
+}
+
+fn usable_blocks(storage: &Storage) -> u32 {
+    storage.blocks().min(MAX_BLOCKS.into()) as u32
 }
 
 fn now() -> u64 {

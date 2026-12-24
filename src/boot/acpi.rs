@@ -1,6 +1,7 @@
 //! ACPI tables: how the firmware describes the hardware. The kernel only reads
 //! where the interrupt controllers and the power management timer are.
 
+use crate::cpu::processors::MAX_PROCESSORS;
 use core::ptr;
 
 /// No table we read is anywhere near this big.
@@ -26,10 +27,41 @@ pub struct Hardware {
     pub io_apics: [Option<IoApic>; 8],
     pub keyboard: Line,
     pub mouse: Line,
-    /// How many processors there are, counting every thread.
-    pub processors: usize,
+    pub processors: Processors,
     /// I/O port of a clock that always runs at the same speed.
     pub pm_timer: Option<u16>,
+}
+
+/// All processors, counting every thread.
+#[derive(Clone, Copy)]
+pub struct Processors {
+    pub count: usize,
+    /// The numbers that interrupts for them go to.
+    ids: [u32; MAX_PROCESSORS],
+}
+
+impl Processors {
+    fn add(&mut self, id: u32) {
+        // Some devices list the same one in the old and in the new way.
+        if self.known().contains(&id) {
+            return;
+        }
+        if let Some(place) = self.ids.get_mut(self.count) {
+            *place = id;
+        }
+        self.count += 1;
+    }
+
+    fn known(&self) -> &[u32] {
+        &self.ids[..self.count.min(MAX_PROCESSORS)]
+    }
+}
+
+impl Hardware {
+    /// The numbers of the processors that the kernel can use.
+    pub fn processors(&self) -> impl Iterator<Item = u32> {
+        self.processors.known().iter().copied()
+    }
 }
 
 /// The old PC interrupt numbers of the PS/2 keyboard and mouse.
@@ -112,10 +144,13 @@ pub unsafe fn read_hardware(root: u64) -> Result<Hardware, &'static str> {
 
 /// Reads the list of interrupt controllers, how the PS/2 devices are wired, and
 /// the number of processors.
-fn parse_interrupts(table: Table) -> ([Option<IoApic>; 8], [Line; 2], usize) {
+fn parse_interrupts(table: Table) -> ([Option<IoApic>; 8], [Line; 2], Processors) {
     let mut io_apics = [None; 8];
     let mut found = 0;
-    let mut processors = 0;
+    let mut processors = Processors {
+        count: 0,
+        ids: [0; MAX_PROCESSORS],
+    };
     // The old wiring, unless the table says otherwise.
     let mut lines = PS2_IRQS.map(|number| Line {
         number: number.into(),
@@ -130,8 +165,16 @@ fn parse_interrupts(table: Table) -> ([Option<IoApic>; 8], [Line; 2], usize) {
         }
         match kind {
             // A processor has one of these, which says whether it works.
-            0 if table.get::<u32>(offset + 4).is_some_and(|f| f & 1 != 0) => processors += 1,
-            9 if table.get::<u32>(offset + 8).is_some_and(|f| f & 1 != 0) => processors += 1,
+            0 if table.get::<u32>(offset + 4).is_some_and(|f| f & 1 != 0) => {
+                if let Some(id) = table.get::<u8>(offset + 3) {
+                    processors.add(id.into());
+                }
+            }
+            9 if table.get::<u32>(offset + 8).is_some_and(|f| f & 1 != 0) => {
+                if let Some(id) = table.get(offset + 4) {
+                    processors.add(id);
+                }
+            }
             1 if found < io_apics.len() => {
                 if let (Some(address), Some(first_line)) =
                     (table.get::<u32>(offset + 4), table.get(offset + 8))

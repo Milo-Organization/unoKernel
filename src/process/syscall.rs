@@ -5,22 +5,24 @@
 //! address in the program's own page tables, and never uses one directly.
 
 use crate::abi::{self, BLOCK_SIZE, Ending, Error, FileInfo, Mouse, PAGE_SIZE, Transfer};
-use crate::cpu::{Frame, interrupts, timer};
+use crate::cpu::paging::Access;
+use crate::cpu::{Frame, timer};
 use crate::{
+    FRAMES,
     boot::firmware,
     console::log,
     drivers::sound,
     input::{keyboard, mouse},
-    network, print,
+    network::{self, sockets},
+    print,
     process::program,
     process::task,
     unofs::{self, Path},
 };
+use core::net::Ipv4Addr;
 
 /// Handles the call that a frame describes, and puts the result in it.
 pub fn handle(frame: &mut Frame) {
-    // SAFETY: the program was running with interrupts on.
-    unsafe { interrupts::enable() };
     let (number, arguments) = frame.system_call();
     frame.set_result(match call(number, arguments) {
         Ok(result) => result,
@@ -50,7 +52,17 @@ fn call(number: u64, [a, b, c, d]: [u64; 4]) -> Result<u64, Error> {
             task::sleep(a);
             Ok(0)
         }
-        abi::ALLOCATE => task::with_program(|program| program.allocate(a))?,
+        abi::ALLOCATE => allocate(a),
+        abi::RELEASE => release(a, b),
+        abi::MEMORY => {
+            let frames = FRAMES.lock();
+            let count = match a {
+                0 => frames.total_frames(),
+                1 => frames.free_frames(),
+                _ => return Err(Error::BadArgument),
+            };
+            Ok((count * PAGE_SIZE) as u64)
+        }
         abi::START => {
             let (mut name, mut argument) = ([0; 64], [0; program::MAX_ARGUMENT]);
             let name = read_text(a, b, &mut name)?;
@@ -126,6 +138,43 @@ fn call(number: u64, [a, b, c, d]: [u64; 4]) -> Result<u64, Error> {
             network::look_up(read_text(a, b, &mut name)?).map(|address| address.to_bits().into())
         }
         abi::OWN_ADDRESS => network::own_address().map(|address| address.to_bits().into()),
+        abi::CONNECT => {
+            let address = u32::try_from(a).map_err(|_| Error::BadArgument)?;
+            sockets::connect(address.into(), port(b)?, c)
+        }
+        abi::LISTEN => sockets::listen(port(a)?),
+        abi::ACCEPT => sockets::accept(a, b),
+        abi::SEND => {
+            let mut buffer = [0; 4096];
+            let data = &mut buffer[..c.min(4096) as usize];
+            read_memory(b, data)?;
+            sockets::send(a, data).map(|count| count as u64)
+        }
+        abi::RECEIVE => {
+            let mut buffer = [0; 4096];
+            let data = &mut buffer[..c.min(4096) as usize];
+            let count = sockets::receive(a, data, d)?;
+            write_memory(b, &data[..count])?;
+            Ok(count as u64)
+        }
+        abi::CLOSE => sockets::close(a).map(|()| 0),
+        abi::OTHER_END => sockets::other_end(a).map(place_to_code),
+        abi::OPEN_PORT => sockets::open_port(port(a)?).map(|(id, port)| id << 16 | u64::from(port)),
+        abi::SEND_MESSAGE => {
+            let address = u32::try_from(b >> 16).map_err(|_| Error::BadArgument)?;
+            let mut buffer = [0; abi::MAX_MESSAGE];
+            let length = usize::try_from(d).map_err(|_| Error::BadArgument)?;
+            let data = buffer.get_mut(..length).ok_or(Error::BadArgument)?;
+            read_memory(c, data)?;
+            sockets::send_message(a, (address.into(), b as u16), data).map(|()| 0)
+        }
+        abi::RECEIVE_MESSAGE => {
+            let mut buffer = [0; abi::MAX_MESSAGE];
+            let data = &mut buffer[..c.min(abi::MAX_MESSAGE as u64) as usize];
+            let (count, address, port) = sockets::receive_message(a, data, d)?;
+            write_memory(b, &data[..count])?;
+            Ok((count as u64) << 48 | place_to_code((address, port)))
+        }
         abi::VOLUME => {
             if a != abi::FOREVER {
                 let volume = u8::try_from(a).map_err(|_| Error::BadArgument)?;
@@ -135,6 +184,14 @@ fn call(number: u64, [a, b, c, d]: [u64; 4]) -> Result<u64, Error> {
         }
         _ => Err(Error::UnknownCall),
     }
+}
+
+fn port(number: u64) -> Result<u16, Error> {
+    u16::try_from(number).map_err(|_| Error::BadArgument)
+}
+
+fn place_to_code((address, port): (Ipv4Addr, u16)) -> u64 {
+    u64::from(address.to_bits()) << 16 | u64::from(port)
 }
 
 fn read_memory(address: u64, buffer: &mut [u8]) -> Result<(), Error> {
@@ -289,26 +346,98 @@ fn write(address: u64, length: u64) -> Result<u64, Error> {
     Ok(text.len() as u64)
 }
 
-impl task::Program {
-    /// Adds pages to a program, and returns the address of the first one.
-    fn allocate(&mut self, pages: u64) -> Result<u64, Error> {
-        let start = self.next_page;
-        let end = pages
-            .checked_mul(PAGE_SIZE as u64)
-            .and_then(|size| start.checked_add(size))
-            .filter(|&end| pages > 0 && end <= program::MEMORY_END)
+/// How many pages to add or remove before others get a turn.
+const PAGES_AT_ONCE: u64 = 256;
+
+/// Adds pages to the program, and returns the address of the first one.
+fn allocate(pages: u64) -> Result<u64, Error> {
+    let size = pages
+        .checked_mul(PAGE_SIZE as u64)
+        .filter(|&size| size > 0)
+        .ok_or(Error::BadArgument)?;
+    let start = task::with_program(|program| {
+        let start = program.next_page;
+        let end = start
+            .checked_add(size)
+            .filter(|&end| end <= program::MEMORY_END)
             .ok_or(Error::BadArgument)?;
-        let mut frames = crate::FRAMES.lock();
-        if (frames.free_frames() as u64).saturating_sub(program::RESERVED_FRAMES) < pages {
+        let free = FRAMES.lock().free_frames() as u64;
+        if free.saturating_sub(program::RESERVED_FRAMES) < pages {
             return Err(Error::OutOfMemory);
         }
-        for page in (start..end).step_by(PAGE_SIZE) {
-            self.space
-                .add_program_page(page, crate::cpu::paging::Access::ReadWrite, &mut frames)
-                .map_err(|_| Error::OutOfMemory)?;
-            // Pages from a call that fails halfway are not used again.
-            self.next_page = page + PAGE_SIZE as u64;
-        }
+        program.next_page = end;
         Ok(start)
+    })??;
+
+    let mut done = 0;
+    while done < pages {
+        let count = PAGES_AT_ONCE.min(pages - done);
+        let result = task::with_program(|program| {
+            let mut frames = FRAMES.lock();
+            if (frames.free_frames() as u64) < program::RESERVED_FRAMES {
+                return Err(Error::OutOfMemory);
+            }
+            for page in done..done + count {
+                let address = start + page * PAGE_SIZE as u64;
+                program
+                    .space
+                    .add_program_page(address, Access::ReadWrite, &mut frames)
+                    .map_err(|_| Error::OutOfMemory)?;
+            }
+            Ok(())
+        })?;
+        done += count;
+        task::give_way();
+        let is_stopping = task::is_stopping();
+        if result.is_err() || is_stopping {
+            // The last pages may not be there.
+            let _ = remove_pages(start, done);
+            result?;
+            return Err(Error::Stopping);
+        }
     }
+    Ok(start)
+}
+
+/// Gives back what `allocate` added.
+fn release(address: u64, pages: u64) -> Result<u64, Error> {
+    let size = pages
+        .checked_mul(PAGE_SIZE as u64)
+        .filter(|&size| size > 0 && address.is_multiple_of(PAGE_SIZE as u64))
+        .ok_or(Error::BadArgument)?;
+    task::with_program(|program| {
+        // The rest of a program's memory always stays.
+        address
+            .checked_add(size)
+            .filter(|&end| address >= program::MEMORY && end <= program.next_page)
+            .ok_or(Error::BadAddress)
+    })??;
+    remove_pages(address, pages)?;
+    Ok(0)
+}
+
+fn remove_pages(address: u64, pages: u64) -> Result<(), Error> {
+    let mut done = 0;
+    while done < pages {
+        let count = PAGES_AT_ONCE.min(pages - done);
+        task::with_program(|program| {
+            let mut frames = FRAMES.lock();
+            for page in done..done + count {
+                let address = address + page * PAGE_SIZE as u64;
+                program
+                    .space
+                    .remove_program_page(address, &mut frames)
+                    .map_err(|_| Error::BadAddress)?;
+            }
+            Ok(())
+        })??;
+        done += count;
+        task::give_way();
+    }
+    // The addresses can be used again if nothing comes after them.
+    task::with_program(|program| {
+        if address + pages * PAGE_SIZE as u64 == program.next_page {
+            program.next_page = address;
+        }
+    })
 }
