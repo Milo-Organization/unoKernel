@@ -3,7 +3,7 @@
 //! that happen when the normal stack is broken.
 
 use super::{Stack, top_of};
-use crate::sync::BootCell;
+use crate::util::sync::BootCell;
 use core::arch::asm;
 use core::mem::size_of;
 

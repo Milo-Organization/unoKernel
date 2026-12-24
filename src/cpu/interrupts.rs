@@ -7,8 +7,8 @@
 //! not wait for a lock. They only leave a note for the main loop.
 
 use super::{paging, port, registers};
-use crate::acpi::{Hardware, IoApic, Line};
-use crate::frames::FrameAllocator;
+use crate::boot::acpi::{Hardware, IoApic, Line};
+use crate::memory::frames::FrameAllocator;
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 // Interrupt numbers. The CPU keeps the first 32 for exceptions.
 pub const TIMER: usize = 0x20;
 pub const KEYBOARD: usize = 0x21;
+pub const MOUSE: usize = 0x22;
 const APIC_ERROR: usize = 0xFE;
 /// Sent when an interrupt goes away before the CPU could take it.
 pub const SPURIOUS: usize = 0xFF;
@@ -74,8 +75,11 @@ pub unsafe fn write_apic(register: u32, value: u32) {
 /// Called for every interrupt that is not an exception.
 pub fn handle(vector: usize) {
     match vector {
-        TIMER => super::timer::tick(),
-        KEYBOARD => crate::keyboard::on_interrupt(),
+        TIMER => {
+            super::timer::tick();
+            crate::console::log::move_bar(super::timer::milliseconds());
+        }
+        KEYBOARD | MOUSE => crate::drivers::ps2::on_interrupt(),
         // This one must not be answered.
         SPURIOUS => return,
         _ => {

@@ -207,28 +207,205 @@ impl Program {
     }
 }
 
-/// A place for data that is still there after the device was off. All programs
-/// share it, and it has no structure of its own, only numbered blocks.
-pub mod storage {
-    use super::{BLOCK_SIZE, Error, abi, call};
+/// Makes a system call that starts with a text.
+fn call_with_text(number: u64, text: &str, c: u64, d: u64) -> Result<u64, Error> {
+    let arguments = [text.as_ptr() as u64, text.len() as u64, c, d];
+    // SAFETY: the kernel only reads the text. The callers in this file only pass
+    // on addresses of buffers that fit.
+    unsafe { call(number, arguments) }
+}
 
-    /// The number of blocks.
-    pub fn size() -> Result<u64, Error> {
-        // SAFETY: this takes no addresses.
-        unsafe { call(abi::STORAGE_SIZE, [0; 4]) }
+/// Files and folders, which are still there after the device was off.
+///
+/// Paths have slashes between their parts. They start at the current folder, or
+/// at the top if there is a slash in front. Capital letters do not matter.
+pub mod files {
+    use super::abi::{self, END, Transfer};
+    pub use super::abi::{FileInfo, MAX_NAME, MAX_PATH};
+    use super::{Error, call, call_with_text};
+
+    fn transfer(
+        number: u64,
+        path: &str,
+        offset: u64,
+        address: u64,
+        length: usize,
+    ) -> Result<usize, Error> {
+        let transfer = Transfer {
+            path: [path.as_ptr() as u64, path.len() as u64],
+            offset,
+            data: [address, length as u64],
+        };
+        // SAFETY: the callers pass on a buffer with this length, which they may
+        // change if the kernel does that.
+        let count = unsafe { call(number, [&raw const transfer as u64, 0, 0, 0]) }?;
+        Ok(count as usize)
     }
 
-    pub fn read(block: u64, buffer: &mut [u8; BLOCK_SIZE]) -> Result<(), Error> {
+    /// Reads from an offset in a file until the buffer is full or the file ends.
+    /// Returns how much that was.
+    pub fn read(path: &str, offset: u64, buffer: &mut [u8]) -> Result<usize, Error> {
         let address = buffer.as_mut_ptr() as u64;
-        // SAFETY: the buffer has the size that the kernel writes.
-        unsafe { call(abi::STORAGE_READ, [block, address, 0, 0]) }.map(|_| ())
+        transfer(abi::READ_FILE, path, offset, address, buffer.len())
     }
 
-    /// Writes a block. It is safe from a loss of power when this returns.
-    pub fn write(block: u64, data: &[u8; BLOCK_SIZE]) -> Result<(), Error> {
+    /// Gives a file new contents, or makes it. If the power fails in the middle,
+    /// all of the old contents are still there.
+    pub fn write(path: &str, data: &[u8]) -> Result<(), Error> {
         let address = data.as_ptr() as u64;
-        // SAFETY: the kernel only reads the data.
-        unsafe { call(abi::STORAGE_WRITE, [block, address, 0, 0]) }.map(|_| ())
+        transfer(abi::REPLACE_FILE, path, 0, address, data.len()).map(|_| ())
+    }
+
+    /// Writes to a part of a file, which can get longer.
+    pub fn write_at(path: &str, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let address = data.as_ptr() as u64;
+        transfer(abi::WRITE_FILE, path, offset, address, data.len()).map(|_| ())
+    }
+
+    /// Adds something at the end of a file.
+    pub fn append(path: &str, data: &[u8]) -> Result<(), Error> {
+        write_at(path, END, data)
+    }
+
+    pub fn make_folder(path: &str) -> Result<(), Error> {
+        call_with_text(abi::MAKE_FOLDER, path, 0, 0).map(|_| ())
+    }
+
+    /// Deletes a file or an empty folder.
+    pub fn remove(path: &str) -> Result<(), Error> {
+        call_with_text(abi::REMOVE, path, 0, 0).map(|_| ())
+    }
+
+    /// Moves a file or folder, or gives it another name.
+    pub fn move_to(from: &str, to: &str) -> Result<(), Error> {
+        call_with_text(abi::MOVE, from, to.as_ptr() as u64, to.len() as u64).map(|_| ())
+    }
+
+    pub fn describe(path: &str) -> Result<FileInfo, Error> {
+        let mut info = FileInfo::EMPTY;
+        call_with_text(abi::DESCRIBE, path, &raw mut info as u64, 0)?;
+        Ok(info)
+    }
+
+    /// Goes through everything in a folder, in no special order. It ends after
+    /// the first error.
+    pub fn list(path: &str) -> List<'_> {
+        List {
+            path,
+            next: Some(0),
+        }
+    }
+
+    pub struct List<'a> {
+        path: &'a str,
+        next: Option<u64>,
+    }
+
+    impl Iterator for List<'_> {
+        type Item = Result<FileInfo, Error>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let place = self.next.take()?;
+            let mut info = FileInfo::EMPTY;
+            match call_with_text(abi::LIST, self.path, &raw mut info as u64, place) {
+                Ok(0) => None,
+                Ok(next) => {
+                    self.next = Some(next);
+                    Some(Ok(info))
+                }
+                Err(error) => Some(Err(error)),
+            }
+        }
+    }
+
+    /// Changes the folder where paths start.
+    pub fn set_folder(path: &str) -> Result<(), Error> {
+        call_with_text(abi::SET_FOLDER, path, 0, 0).map(|_| ())
+    }
+
+    /// The path of the current folder.
+    pub fn folder(buffer: &mut [u8; MAX_PATH]) -> &str {
+        let arguments = [buffer.as_mut_ptr() as u64, MAX_PATH as u64, 0, 0];
+        // SAFETY: the buffer has this size.
+        let length = unsafe { call(abi::GET_FOLDER, arguments) }.unwrap_or(0);
+        str::from_utf8(&buffer[..length as usize]).unwrap_or("/")
+    }
+
+    /// How much room there is, and how much of that is free, in bytes.
+    pub fn space() -> Result<(u64, u64), Error> {
+        // SAFETY: this takes no addresses.
+        unsafe { Ok((call(abi::SPACE, [0; 4])?, call(abi::SPACE, [1, 0, 0, 0])?)) }
+    }
+}
+
+pub mod sound {
+    use super::{Error, abi, call};
+
+    /// How many samples there are in a second.
+    pub const RATE: u32 = 48_000;
+    /// For the left and the right speaker.
+    pub type Sample = [i16; 2];
+
+    /// Plays samples after everything that this program has played before.
+    /// Returns when all of them are on their way, but not heard yet.
+    pub fn play(samples: &[Sample]) -> Result<(), Error> {
+        let arguments = [samples.as_ptr() as u64, samples.len() as u64, 0, 0];
+        // SAFETY: the kernel only reads the samples.
+        unsafe { call(abi::PLAY, arguments) }.map(|_| ())
+    }
+
+    /// How loud everything is, up to 100.
+    pub fn volume() -> Result<u8, Error> {
+        // SAFETY: this takes no addresses.
+        unsafe { call(abi::VOLUME, [abi::FOREVER, 0, 0, 0]) }.map(|volume| volume as u8)
+    }
+
+    pub fn set_volume(volume: u8) -> Result<(), Error> {
+        // SAFETY: as above.
+        unsafe { call(abi::VOLUME, [volume.into(), 0, 0, 0]) }.map(|_| ())
+    }
+}
+
+pub mod mouse {
+    pub use super::abi::Mouse;
+    use super::{Error, abi, call};
+
+    /// Waits until the mouse is not in the state any more that the program
+    /// knows, but not longer than a number of milliseconds.
+    pub fn read_within(known: Mouse, milliseconds: u64) -> Result<Mouse, Error> {
+        // SAFETY: this takes no addresses.
+        let code = unsafe { call(abi::READ_MOUSE, [known.to_code(), milliseconds, 0, 0]) };
+        code.map(Mouse::from_code)
+    }
+}
+
+/// The width and height of the screen, in pixels.
+pub fn screen_size() -> (u32, u32) {
+    // SAFETY: this takes no addresses.
+    let size = unsafe { call(abi::SCREEN_SIZE, [0; 4]) }.unwrap_or(0);
+    ((size >> 16) as u32, (size & 0xFFFF) as u32)
+}
+
+pub mod network {
+    use super::{Error, abi, call, call_with_text};
+    pub use core::net::Ipv4Addr;
+
+    /// Asks another device for an answer. Returns how long it took, in
+    /// microseconds. The longest time to wait is in milliseconds.
+    pub fn ping(address: Ipv4Addr, timeout: u64) -> Result<u64, Error> {
+        // SAFETY: this takes no addresses of memory.
+        unsafe { call(abi::PING, [address.to_bits().into(), timeout, 0, 0]) }
+    }
+
+    /// Finds the address of a name. Addresses written as text work as well.
+    pub fn look_up(name: &str) -> Result<Ipv4Addr, Error> {
+        call_with_text(abi::LOOK_UP, name, 0, 0).map(|address| (address as u32).into())
+    }
+
+    /// The address of this device.
+    pub fn own_address() -> Result<Ipv4Addr, Error> {
+        // SAFETY: this takes no addresses.
+        unsafe { call(abi::OWN_ADDRESS, [0; 4]) }.map(|address| (address as u32).into())
     }
 }
 

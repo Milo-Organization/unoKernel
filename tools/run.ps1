@@ -4,15 +4,24 @@
 #   tools\run.ps1 -Release   the same, with an optimized build
 #   tools\run.ps1 -Test      run the self tests without a window
 #
+# These also add programs of your own, and run commands when the kernel starts:
+#
+#   tools\run.ps1 -Program C:\path\to\miloOS -Autostart 'run miloOS'
+#
+# Add -Logo C:\path\to\picture.png to replace the logo at the start.
+#
 # With a window, the virtual machine keeps its files in target/boot/<profile>/run.
-# Put programs into the folder esp/programs there. disk.img is its storage.
+# Put programs into the folder esp/programs there. disk.img has its files, and
+# usb.img is a USB drive. Commands in esp/autostart.txt run at the start, and
+# esp/logo.png is the logo if it exists.
 #
 # It also works on Linux with PowerShell 7, QEMU and OVMF installed.
 
 [CmdletBinding()] # refuses mistyped options
-param([switch]$Test, [switch]$Release)
+param([switch]$Test, [switch]$Release, [string[]]$Program = @(), [string[]]$Autostart, [string]$Logo)
 
 $ErrorActionPreference = 'Stop'
+if ($Test -and ($Program -or $Autostart -or $Logo)) { throw 'The self tests have their own files.' }
 $root = Split-Path -Parent $PSScriptRoot
 $profileName = if ($Release) { 'release' } else { 'debug' }
 $timeoutSeconds = 240
@@ -67,7 +76,7 @@ function Build-Kernel($name, $features) {
 
 function Start-Qemu($folder, $extra) {
     $options = @(
-        '-machine', 'q35', '-m', '256M', '-net', 'none',
+        '-machine', 'q35', '-m', '256M',
         '-drive', "`"if=pflash,format=raw,unit=0,readonly=on,file=$firmware`"",
         '-drive', 'format=raw,file=fat:rw:esp'
     ) + $extra
@@ -81,13 +90,48 @@ function Start-Qemu($folder, $extra) {
 if (-not $Test) {
     Invoke-Build (Join-Path $root 'programs') @()
     $folder = Build-Kernel 'run' ''
+    foreach ($path in $Program) { Copy-Item -LiteralPath $path (Join-Path $folder 'esp/programs') }
+    if ($Logo) { Copy-Item -LiteralPath $Logo (Join-Path $folder 'esp/logo.png') }
+    # Without this option, the commands from the last time stay.
+    if ($PSBoundParameters.ContainsKey('Autostart')) {
+        [IO.File]::WriteAllLines((Join-Path $folder 'esp/autostart.txt'), $Autostart)
+    }
     # This disk stays, so that programs find what they stored.
     $disk = Join-Path $folder 'disk.img'
     if (-not (Test-Path -LiteralPath $disk)) { New-Disk $disk 64 }
+    # Only used if there is no other disk with a partition for the kernel.
+    $stick = Join-Path $folder 'usb.img'
+    if (-not (Test-Path -LiteralPath $stick)) { New-Disk $stick 16 }
+    $sound = if ($env:OS -eq 'Windows_NT') { 'dsound' } else { 'none' }
     $process = Start-Qemu $folder @('-serial', 'stdio', '-device', 'qemu-xhci', '-device', 'usb-kbd',
-        '-drive', 'if=none,id=storage,format=raw,file=disk.img', '-device', 'nvme,serial=uno,drive=storage')
+        '-device', 'usb-tablet', '-audiodev', "$sound,id=sound", '-device', 'intel-hda',
+        '-device', 'hda-output,audiodev=sound', '-nic', 'user,model=e1000e',
+        '-drive', 'if=none,id=storage,format=raw,file=disk.img', '-device', 'nvme,serial=uno,drive=storage',
+        '-drive', 'if=none,id=stick,format=raw,file=usb.img', '-device', 'usb-storage,drive=stick')
     try { $process.WaitForExit() } finally { if (-not $process.HasExited) { $process.Kill() } }
     exit $process.ExitCode
+}
+
+# Finds out how high the first tone in a recording is, in hertz.
+function Get-Tone($path) {
+    if (-not (Test-Path -LiteralPath $path)) { return 0 }
+    $bytes = [IO.File]::ReadAllBytes($path)
+    # After the header, there are 16 bits for each of two speakers.
+    $rate = [BitConverter]::ToInt32($bytes, 24)
+    $read = { param($i) [BitConverter]::ToInt16($bytes, 44 + $i * 4) }
+    $count = [Math]::Floor(($bytes.Length - 44) / 4)
+    $start = 0
+    while ($start -lt $count -and [Math]::Abs((& $read $start)) -lt 1000) { $start += 37 }
+    $length = [int]($rate / 2)
+    if ($start + $length -gt $count) { return 0 }
+    $waves = 0
+    $wasPositive = $true
+    for ($i = $start; $i -lt $start + $length; $i++) {
+        $isPositive = (& $read $i) -gt 0
+        if ($isPositive -and -not $wasPositive) { $waves++ }
+        $wasPositive = $isPositive
+    }
+    return $waves * 2
 }
 
 # QEMU's exit code comes from `cpu::exit_vm`: 33 for success, 35 for a panic. It
@@ -109,14 +153,25 @@ try {
         $t.Folder = Build-Kernel "$($t.Name)-$PID" $t.Name
         Copy-Item -LiteralPath $emptyDisk (Join-Path $t.Folder 'nvme.img')
         Copy-Item -LiteralPath $emptyDisk (Join-Path $t.Folder 'sata.img')
+        Copy-Item -LiteralPath $emptyDisk (Join-Path $t.Folder 'usb.img')
+        [IO.File]::WriteAllText((Join-Path $t.Folder 'esp/autostart.txt'), "# For the tests`r`nrun hello autostart`r`n")
     }
     foreach ($t in $tests) {
         # With icount, time in the virtual machine depends on the instructions it
         # runs. Otherwise it would lose timer ticks when the computer is busy.
         $t.Process = Start-Qemu $t.Folder @('-display', 'none', '-no-reboot', '-serial', 'file:serial.txt',
             '-icount', 'shift=2,sleep=off',
-            '-device', 'qemu-xhci,id=usb', '-device', 'usb-kbd,bus=usb.0,port=1',
+            '-device', 'qemu-xhci,id=usb,p2=8,p3=8', '-device', 'usb-kbd,bus=usb.0,port=1',
             '-device', 'usb-hub,bus=usb.0,port=2', '-device', 'usb-kbd,bus=usb.0,port=2.3',
+            '-device', 'usb-mouse,bus=usb.0,port=2.1', '-device', 'usb-tablet,bus=usb.0,port=3',
+            '-drive', 'if=none,id=stick,format=raw,cache=unsafe,file=usb.img',
+            '-device', 'usb-storage,bus=usb.0,port=5,drive=stick',
+            # Each card has a network of its own, which leads nowhere else.
+            '-netdev', 'user,id=one,restrict=on', '-device', 'e1000,netdev=one,romfile=',
+            '-netdev', 'user,id=two,restrict=on', '-device', 'e1000e,netdev=two,romfile=',
+            '-netdev', 'user,id=three,restrict=on', '-device', 'usb-net,bus=usb.0,port=4,netdev=three',
+            '-audiodev', 'wav,id=sound,path=sound.wav', '-device', 'intel-hda',
+            '-device', 'hda-output,audiodev=sound',
             '-drive', 'if=none,id=nvme,format=raw,cache=unsafe,file=nvme.img', '-device', 'nvme,serial=uno,drive=nvme',
             '-drive', 'format=raw,cache=unsafe,file=sata.img',
             '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04')
@@ -137,6 +192,13 @@ try {
         $log = Join-Path $t.Folder 'serial.txt'
         $output = if (Test-Path -LiteralPath $log) { [IO.File]::ReadAllText($log) } else { '' }
         if (-not $output.Contains($t.Text)) { $passed = $false }
+        if ($passed -and $t.Name -eq 'self-test') {
+            $tone = Get-Tone (Join-Path $t.Folder 'sound.wav')
+            if ([Math]::Abs($tone - 1000) -gt 10) {
+                $result = "played a tone of $tone hertz instead of 1000"
+                $passed = $false
+            }
+        }
         if ($passed) {
             Write-Host "PASS  $($t.Name)"
         } else {

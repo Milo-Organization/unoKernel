@@ -12,9 +12,9 @@ pub mod timer;
 
 pub use exceptions::Frame;
 
-use crate::frames::FRAME_SIZE;
-use crate::sync::BootCell;
-use crate::text::Text;
+use crate::memory::frames::FRAME_SIZE;
+use crate::util::sync::BootCell;
+use crate::util::text::Text;
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 

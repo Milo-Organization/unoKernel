@@ -1,16 +1,28 @@
 //! The command prompt.
 
-use crate::abi::{Ending, Error};
-use crate::acpi::Hardware;
-use crate::firmware::{self, Location};
-use crate::frames::FRAME_SIZE;
-use crate::keyboard::{self, Key};
-use crate::smbios::Device;
-use crate::uefi::BootInfo;
-use crate::{FRAMES, cpu, disk, log, print, println, program, task, usb};
+use crate::abi::{BLOCK_SIZE, Ending, Error};
+use crate::boot::acpi::Hardware;
+use crate::boot::firmware::{self, Location};
+use crate::boot::smbios::Device;
+use crate::boot::uefi::BootInfo;
+use crate::input::keyboard::{self, Key};
+use crate::memory::frames::FRAME_SIZE;
+use crate::{
+    FRAMES,
+    console::log,
+    cpu,
+    drivers::{disk, ps2, sound, usb},
+    network, print, println,
+    process::program,
+    process::task,
+    unofs::{self, Path},
+};
 use core::fmt;
 
-const PROMPT: &str = "uno: ";
+/// Has commands to run at the start. The one on the unoKernel partition counts
+/// before the one on the disk that the kernel starts from.
+const AUTOSTART: &str = "/autostart.txt";
+
 const LINE_LENGTH: usize = 200;
 
 /// What the kernel found out about the device while starting.
@@ -27,7 +39,7 @@ struct Command {
     run: fn(&System, &str),
 }
 
-const COMMANDS: [Command; 16] = [
+const COMMANDS: [Command; 31] = [
     Command {
         name: "help",
         argument: "",
@@ -75,6 +87,96 @@ const COMMANDS: [Command; 16] = [
         argument: "",
         description: "list the disks",
         run: |_, _| disk::print_all(),
+    },
+    Command {
+        name: "ls",
+        argument: "{folder}",
+        description: "list what is in a folder",
+        run: |_, path| report(path, list_folder),
+    },
+    Command {
+        name: "cd",
+        argument: "{folder}",
+        description: "go to a folder, or to the top",
+        run: |_, path| report(if path.is_empty() { "/" } else { path }, change_folder),
+    },
+    Command {
+        name: "mkdir",
+        argument: "{folder}",
+        description: "make a folder",
+        run: |_, path| with_path(path, unofs::make_folder),
+    },
+    Command {
+        name: "read",
+        argument: "{file}",
+        description: "show what is in a file",
+        run: |_, path| with_path(path, show_file),
+    },
+    Command {
+        name: "write",
+        argument: "{file} {text}",
+        description: "replace what is in a file, or make one",
+        run: |_, line| write_file(line, true),
+    },
+    Command {
+        name: "append",
+        argument: "{file} {text}",
+        description: "add a line to a file",
+        run: |_, line| write_file(line, false),
+    },
+    Command {
+        name: "copy",
+        argument: "{file} {to}",
+        description: "copy a file",
+        run: |_, line| with_two_paths(line, copy_file),
+    },
+    Command {
+        name: "move",
+        argument: "{path} {to}",
+        description: "move or rename a file or folder",
+        run: |_, line| with_two_paths(line, unofs::move_to),
+    },
+    Command {
+        name: "remove",
+        argument: "{path}",
+        description: "delete a file or an empty folder",
+        run: |_, path| with_path(path, unofs::remove),
+    },
+    Command {
+        name: "format",
+        argument: "",
+        description: "delete all files on the unoKernel partition",
+        run: |_, answer| format_storage(answer),
+    },
+    Command {
+        name: "beep",
+        argument: "{frequency}",
+        description: "play a tone",
+        run: |_, frequency| beep(frequency),
+    },
+    Command {
+        name: "volume",
+        argument: "{0-100}",
+        description: "show or change how loud sound is",
+        run: |_, volume| change_volume(volume),
+    },
+    Command {
+        name: "network",
+        argument: "",
+        description: "show network cards and addresses",
+        run: |_, _| network::print_all(),
+    },
+    Command {
+        name: "ping",
+        argument: "{address}",
+        description: "check if another device answers",
+        run: |_, name| ping(name),
+    },
+    Command {
+        name: "autostart",
+        argument: "",
+        description: "show what runs when the kernel starts",
+        run: |system, _| show_autostart(system),
     },
     Command {
         name: "memory",
@@ -131,12 +233,84 @@ const COMMANDS: [Command; 16] = [
 
 /// Reads and runs commands forever.
 pub fn run(system: &System) -> ! {
+    /// Shorter than this, the logo would only be a flash.
+    const SPLASH_TIME: u64 = 2000;
+
+    if log::is_splashing() && cpu::timer::is_running() {
+        keyboard::read_key(Some(SPLASH_TIME));
+    }
+    log::end_splash();
+    autostart(system);
     let mut line = Line::new();
     loop {
-        print!("{PROMPT}");
+        print!("{}", Prompt(task::folder()));
         line.read();
         execute(system, line.as_str());
     }
+}
+
+/// Says which folder commands are for, unless that is the top one.
+struct Prompt(Path);
+
+impl fmt::Display for Prompt {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.0.is_top() {
+            f.write_str("uno: ")
+        } else {
+            write!(f, "uno {}: ", self.0)
+        }
+    }
+}
+
+/// Gets the commands to run at the start, from wherever they are.
+fn read_autostart<'a>(system: &System, buffer: &'a mut [u8; BLOCK_SIZE]) -> &'a str {
+    let path = Path::TOP.join(AUTOSTART);
+    let count = path.and_then(|path| unofs::read(&path, 0, buffer));
+    let count = count.unwrap_or_else(|_| {
+        let file = system.info.files.autostart;
+        buffer[..file.len()].copy_from_slice(file);
+        file.len()
+    });
+    str::from_utf8(&buffer[..count]).unwrap_or("")
+}
+
+/// Splits it into commands. Empty lines and comments do nothing.
+fn commands_in(text: &str) -> impl Iterator<Item = &str> {
+    // Some editors put this at the start of a file.
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// Runs the commands that someone chose for the start. A key stops that, because
+/// they could be a mistake that there would be no way out of.
+fn autostart(system: &System) {
+    const TIME: u64 = 1000;
+
+    let mut buffer = [0; BLOCK_SIZE];
+    let mut commands = commands_in(read_autostart(system, &mut buffer)).peekable();
+    if commands.peek().is_none() || !cpu::timer::is_running() {
+        return;
+    }
+    println!("autostart: press a key to skip it");
+    if keyboard::read_key(Some(cpu::timer::milliseconds() + TIME)).is_some() {
+        println!("autostart: skipped\n");
+        return;
+    }
+    for command in commands {
+        println!("{}{command}", Prompt(task::folder()));
+        execute(system, command);
+    }
+}
+
+fn show_autostart(system: &System) {
+    let mut buffer = [0; BLOCK_SIZE];
+    let mut commands = commands_in(read_autostart(system, &mut buffer)).peekable();
+    if commands.peek().is_none() {
+        println!("nothing, but this would change that: write {AUTOSTART} run hello");
+    }
+    commands.for_each(|command| println!("  {command}"));
 }
 
 /// Runs one line. Capital letters do not matter in the name of a command.
@@ -212,7 +386,7 @@ fn help() {
             ..
         } = command;
         // Formatting cannot fill up two pieces of text to one width.
-        let width = 20 - name.len();
+        let width = 21 - name.len();
         println!("  {name} {argument:width$}{description}");
     }
 }
@@ -225,16 +399,6 @@ fn list_programs() {
     names.for_each(|name| println!("  {name}"));
 }
 
-fn explain(error: Error) -> &'static str {
-    match error {
-        Error::NotFound => "there is no program with this name",
-        Error::OutOfMemory => "there is not enough memory",
-        Error::TooManyTasks => "too many are running",
-        Error::BadProgram => "it is not a program for this kernel",
-        _ => "the kernel cannot run it",
-    }
-}
-
 /// Starts a program from a line with its name and argument. Reports problems.
 fn begin(line: &str, parent: Option<u64>) -> Option<(&str, u64)> {
     if line.is_empty() {
@@ -245,7 +409,7 @@ fn begin(line: &str, parent: Option<u64>) -> Option<(&str, u64)> {
     match program::start(name, argument.trim_start(), parent) {
         Ok(id) => Some((name, id)),
         Err(error) => {
-            println!("cannot run \"{name}\": {}", explain(error));
+            println!("cannot run \"{name}\": {error}");
             None
         }
     }
@@ -283,6 +447,228 @@ fn stop_program(number: &str) {
     }
 }
 
+/// Splits off the first part. It can have spaces if it is in quotes.
+fn split_path(line: &str) -> (&str, &str) {
+    let split = match line.strip_prefix('"') {
+        Some(rest) => rest.split_once('"'),
+        None => line.split_once(' '),
+    };
+    let (path, rest) = split.unwrap_or((line, ""));
+    (path, rest.trim_start())
+}
+
+/// Does something with a path that someone typed, and says if it did not work.
+fn report(path: &str, action: impl FnOnce(&Path) -> Result<(), Error>) {
+    let path = path
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(path);
+    if let Err(error) = task::folder().join(path).and_then(|path| action(&path)) {
+        println!("this did not work: {error}");
+    }
+}
+
+/// The same, but no path does not mean the current folder.
+fn with_path(path: &str, action: impl FnOnce(&Path) -> Result<(), Error>) {
+    if path.is_empty() {
+        println!("which file or folder?");
+    } else {
+        report(path, action);
+    }
+}
+
+fn with_two_paths(line: &str, action: impl FnOnce(&Path, &Path) -> Result<(), Error>) {
+    let (from, to) = split_path(line);
+    if from.is_empty() || to.is_empty() {
+        println!("this needs two paths, with \"quotes\" if there are spaces in them");
+        return;
+    }
+    report(to, |to| action(&task::folder().join(from)?, to));
+}
+
+fn list_folder(path: &Path) -> Result<(), Error> {
+    let mut place = 0;
+    while let Some((next, entry)) = unofs::list(path, place)? {
+        if entry.is_folder() {
+            println!("  {:>12}  {}", "folder", entry.name());
+        } else {
+            println!("  {:>12}  {}", entry.size, entry.name());
+        }
+        place = next;
+    }
+    if place == 0 {
+        println!("it is empty");
+    }
+    Ok(())
+}
+
+fn change_folder(path: &Path) -> Result<(), Error> {
+    if !unofs::describe(path)?.is_folder() {
+        return Err(Error::NotAFolder);
+    }
+    task::set_folder(*path);
+    Ok(())
+}
+
+fn show_file(path: &Path) -> Result<(), Error> {
+    let mut buffer = [0; BLOCK_SIZE];
+    let (mut offset, mut last) = (0, b'\n');
+    loop {
+        let count = unofs::read(path, offset, &mut buffer)?;
+        if count == 0 || keyboard::take_key() == Some(Key::Stop) {
+            break;
+        }
+        for chunk in buffer[..count].utf8_chunks() {
+            print!("{}", chunk.valid());
+            if !chunk.invalid().is_empty() {
+                print!("?");
+            }
+        }
+        offset += count as u64;
+        last = buffer[count - 1];
+        // Big files take a while.
+        task::give_way();
+    }
+    if last != b'\n' {
+        println!();
+    }
+    Ok(())
+}
+
+fn write_file(line: &str, is_new: bool) {
+    let (path, text) = split_path(line);
+    if path.is_empty() {
+        println!("which file?");
+        return;
+    }
+    let mut data = [0; LINE_LENGTH + 1];
+    data[..text.len()].copy_from_slice(text.as_bytes());
+    data[text.len()] = b'\n';
+    let data = &data[..text.len() + 1];
+    report(path, |path| {
+        let (length, mut source) = (data.len() as u64, unofs::from_slice(data));
+        if is_new {
+            unofs::replace(path, length, &mut source)
+        } else {
+            unofs::write(path, None, length, &mut source)
+        }
+    });
+}
+
+fn copy_file(from: &Path, to: &Path) -> Result<(), Error> {
+    if unofs::describe(from)?.is_folder() {
+        return Err(Error::IsAFolder);
+    }
+    match unofs::describe(to) {
+        Ok(_) => return Err(Error::AlreadyExists),
+        Err(Error::NotFound) => {}
+        Err(error) => return Err(error),
+    }
+    unofs::write(to, None, 0, &mut unofs::from_slice(&[]))?;
+    let mut buffer = [0; BLOCK_SIZE];
+    let mut offset = 0;
+    loop {
+        let result = unofs::read(from, offset, &mut buffer).and_then(|count| {
+            let mut source = unofs::from_slice(&buffer[..count]);
+            unofs::write(to, Some(offset), count as u64, &mut source).map(|()| count)
+        });
+        match result {
+            Ok(0) => return Ok(()),
+            Ok(count) => offset += count as u64,
+            Err(error) => {
+                // Half a copy would look like a whole one.
+                let _ = unofs::remove(to);
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn format_storage(answer: &str) {
+    if unofs::state() == unofs::State::Missing {
+        println!("{}", Error::NoStorage);
+    } else if answer != "yes" {
+        println!("this deletes everything on the unoKernel partition, for good");
+        println!("if that is what you want, type \"format yes\"");
+    } else {
+        match unofs::format() {
+            Ok(()) => {
+                task::set_folder(Path::TOP);
+                println!("done");
+            }
+            Err(error) => println!("this did not work: {error}"),
+        }
+    }
+}
+
+fn beep(frequency: &str) {
+    let frequency = if frequency.is_empty() {
+        Some(880)
+    } else {
+        frequency.parse().ok().filter(|f| (20..=20_000).contains(f))
+    };
+    match frequency.map(|frequency| sound::beep(frequency, 300)) {
+        Some(Ok(())) => {}
+        Some(Err(error)) => println!("cannot play sound: {error}"),
+        None => println!("the frequency has to be from 20 to 20000"),
+    }
+}
+
+fn change_volume(volume: &str) {
+    if !volume.is_empty() {
+        let volume = volume.parse().ok();
+        let Some(volume) = volume.filter(|&volume| volume <= sound::MAX_VOLUME) else {
+            println!("the volume has to be from 0 to {}", sound::MAX_VOLUME);
+            return;
+        };
+        if let Err(error) = sound::set_volume(volume) {
+            println!("cannot play sound: {error}");
+            return;
+        }
+    }
+    match sound::volume() {
+        Some(volume) => println!("the volume is {volume}"),
+        None => println!("there is no sound card"),
+    }
+}
+
+fn ping(name: &str) {
+    const ROUNDS: usize = 4;
+    const TIMEOUT: u64 = 2000;
+
+    if name.is_empty() {
+        println!("which address? try \"network\" for the one of the router");
+        return;
+    }
+    let address = match network::look_up(name) {
+        Ok(address) => address,
+        Err(error) => {
+            println!("cannot find \"{name}\": {error}");
+            return;
+        }
+    };
+    for round in 0..ROUNDS {
+        if round > 0 {
+            let until = Some(cpu::timer::milliseconds() + 500);
+            if keyboard::read_key(until) == Some(Key::Stop) {
+                return;
+            }
+        }
+        match network::ping(address, TIMEOUT) {
+            Ok(time) => println!(
+                "answer from {address} after {}.{:03} ms",
+                time / 1000,
+                time % 1000
+            ),
+            Err(Error::TimedOut) => println!("no answer from {address}"),
+            Err(error) => {
+                println!("cannot reach {address}: {error}");
+                return;
+            }
+        }
+    }
+}
+
 fn system_information(system: &System) {
     let System {
         info,
@@ -311,7 +697,27 @@ fn system_information(system: &System) {
         Some(screen) => println!("  screen     {}x{}", screen.width, screen.height),
         None => println!("  screen     none"),
     }
-    println!("  usb        keyboards: {}", usb::keyboards());
+    println!("  keyboards  {} on USB", usb::keyboards());
+    let ps2_mouse = if ps2::has_mouse() { ", and PS/2" } else { "" };
+    println!("  mice       {} on USB{ps2_mouse}", usb::mice());
+    match sound::name() {
+        Some(name) => println!("  sound      {name}"),
+        None => println!("  sound      none"),
+    }
+    match network::own_address() {
+        Ok(address) => println!("  network    {address}"),
+        Err(error) => println!("  network    none, {error}"),
+    }
+    match unofs::space() {
+        Ok((total, free)) => {
+            println!(
+                "  files      {} KiB used of {} KiB",
+                (total - free) / 1024,
+                total / 1024
+            );
+        }
+        Err(error) => println!("  files      none, {error}"),
+    }
     println!("  firmware   {}", info.firmware);
     println!("  uefi       {}", info.uefi_version);
     if let Some(time) = firmware::time() {
@@ -403,6 +809,46 @@ fn power_off() {
     println!("the firmware did not turn the device off");
 }
 
+fn test_files(system: &System) {
+    let is = |path: &str, expected: &[u8]| {
+        let mut buffer = [0; 100];
+        let path = Path::TOP.join(path).expect("the path is fine");
+        unofs::read(&path, 0, &mut buffer).is_ok_and(|count| &buffer[..count] == expected)
+    };
+    for line in [
+        "mkdir /shell",
+        "cd shell",
+        "mkdir \"two words\"",
+        "cd two words",
+        "write ../note first",
+        "append ../note second",
+        "copy ../note \"a copy\"",
+        "move \"a copy\" /shell/b",
+        "ls ..",
+        "ls",
+        "read ../note",
+        "read /shell",
+        "cd nowhere",
+        "remove",
+    ] {
+        execute(system, line);
+    }
+    assert_eq!(task::folder().as_str(), "/shell/two words");
+    assert!(is("/shell/note", b"first\nsecond\n"));
+    assert!(is("/shell/b", b"first\nsecond\n"));
+    for line in [
+        "remove ../note",
+        "remove ../b",
+        "cd",
+        "remove \"/shell/two words\"",
+        "remove shell",
+    ] {
+        execute(system, line);
+    }
+    let path = Path::TOP.join("shell").expect("the path is fine");
+    assert_eq!(unofs::describe(&path).err(), Some(Error::NotFound));
+}
+
 pub fn self_test(system: &System) {
     let mut line = Line::new();
     for character in "helq".chars() {
@@ -431,8 +877,22 @@ pub fn self_test(system: &System) {
     assert!(
         COMMANDS
             .iter()
-            .all(|c| c.name.len() + c.argument.len() < 20)
+            .all(|c| c.name.len() + c.argument.len() < 21)
     );
+
+    assert_eq!(split_path("a b c"), ("a", "b c"));
+    assert_eq!(split_path("\"a b\"  c"), ("a b", "c"));
+    assert_eq!(split_path("\"a b"), ("\"a b", ""));
+    let text = "\u{FEFF}# comment\r\n\r\n run hello \r\nbeep\n";
+    assert!(commands_in(text).eq(["run hello", "beep"]));
+    // Something on the unoKernel partition counts more than the boot disk.
+    let mut buffer = [0; BLOCK_SIZE];
+    assert!(commands_in(read_autostart(system, &mut buffer)).eq(["run hello autostart"]));
+    execute(system, "write /autostart.txt run count 1");
+    assert!(commands_in(read_autostart(system, &mut buffer)).eq(["run count 1"]));
+    execute(system, "autostart");
+    execute(system, "remove /autostart.txt");
+    test_files(system);
 
     // Everything that comes back.
     for line in [
@@ -451,6 +911,15 @@ pub fn self_test(system: &System) {
         "uptime",
         "time",
         "echo  hi  there ",
+        "format",
+        "beep",
+        "beep 1",
+        "volume 40",
+        "volume 101",
+        "network",
+        "ping",
+        "ping 10.0.2.2",
+        "autostart",
     ] {
         execute(system, line);
     }

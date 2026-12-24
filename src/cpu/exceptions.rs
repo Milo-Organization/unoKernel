@@ -4,9 +4,9 @@
 use super::segments::{self, CRITICAL_STACK, KERNEL_CODE, TablePointer};
 use super::{context, interrupts};
 use crate::abi::Ending;
-use crate::frames::FRAME_SIZE;
-use crate::sync::BootCell;
-use crate::{print, println, syscall, task};
+use crate::memory::frames::FRAME_SIZE;
+use crate::util::sync::BootCell;
+use crate::{print, println, process::syscall, process::task};
 use core::arch::{asm, naked_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -341,7 +341,7 @@ extern "sysv64" fn handle(frame: &mut Frame) {
         frame.rip = attempt_failed as *const () as u64;
         return;
     }
-    crate::log::start_panic();
+    crate::console::log::start_panic();
     println!("\nCPU exception {vector}: {}", NAMES[vector]);
     let address = page_fault_address();
     if vector == PAGE_FAULT {
@@ -400,6 +400,7 @@ pub unsafe fn prepare() {
         0..32 => ENTRIES[vector],
         interrupts::TIMER => entry::<{ interrupts::TIMER }>,
         interrupts::KEYBOARD => entry::<{ interrupts::KEYBOARD }>,
+        interrupts::MOUSE => entry::<{ interrupts::MOUSE }>,
         interrupts::SPURIOUS => entry::<{ interrupts::SPURIOUS }>,
         _ => entry::<{ interrupts::UNEXPECTED }>,
     };

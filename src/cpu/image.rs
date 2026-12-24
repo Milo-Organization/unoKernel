@@ -2,7 +2,7 @@
 //! kernel together with the headers of its file, which list the sections.
 
 use super::paging::Access;
-use crate::frames::FRAME_SIZE;
+use crate::memory::frames::FRAME_SIZE;
 
 const CAN_EXECUTE: u32 = 1 << 29;
 const CAN_WRITE: u32 = 1 << 31;

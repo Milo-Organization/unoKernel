@@ -56,7 +56,7 @@ jobs:
           cargo build --release --locked
           (cd programs && cargo build --release --locked)
           mkdir -p usb/EFI/BOOT usb/programs out/files
-          for program in hello count note; do
+          for program in hello count note tune; do
             cp "programs/target/x86_64-unknown-none/release/$program" usb/programs/
           done
           cp target/x86_64-unknown-uefi/release/unokernel.efi usb/EFI/BOOT/BOOTX64.EFI

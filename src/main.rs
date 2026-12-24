@@ -8,28 +8,27 @@
 #![no_main]
 
 mod abi;
-mod acpi;
+mod boot;
+mod console;
 mod cpu;
-mod disk;
-mod firmware;
-mod frames;
-mod keyboard;
-mod log;
-mod pci;
-mod program;
-mod screen;
-mod serial;
+mod drivers;
+mod input;
+mod memory;
+mod network;
+mod process;
 mod shell;
-mod smbios;
-mod sync;
-mod syscall;
-mod task;
-mod text;
-mod uefi;
-mod usb;
+mod unofs;
+mod util;
 
+use boot::{acpi, firmware, smbios, uefi};
+use console::{log, screen};
 use core::panic::PanicInfo;
-use sync::{BootCell, SpinLock};
+use drivers::{disk, ps2, serial, sound, usb};
+use input::{keyboard, mouse};
+use memory::frames;
+use process::{program, task};
+use util::checksum;
+use util::sync::{BootCell, SpinLock};
 
 static BOOT_INFO: BootCell<Option<uefi::BootInfo>> = BootCell::new(None);
 static FRAMES: SpinLock<frames::FrameAllocator> = SpinLock::new(frames::FrameAllocator::new());
@@ -61,12 +60,17 @@ extern "sysv64" fn kernel_main() -> ! {
     if let Some(framebuffer) = info.framebuffer {
         // SAFETY: the firmware described this framebuffer, and it stays mapped.
         unsafe { log::start_console(framebuffer) };
+        mouse::set_screen_size(framebuffer.width, framebuffer.height);
     }
+    let logo = log::show_splash(info.files.logo);
 
     println!("unoKernel {}", env!("CARGO_PKG_VERSION"));
     match info.framebuffer {
         Some(fb) => println!("screen: {}x{}", fb.width, fb.height),
         None => println!("screen: none, using serial only"),
+    }
+    if let Err(problem) = logo {
+        println!("logo: cannot use logo.png, {problem}");
     }
 
     let hardware = info
@@ -82,7 +86,7 @@ extern "sysv64" fn kernel_main() -> ! {
     // SAFETY: this runs once, and the address came from the firmware.
     unsafe {
         firmware::init(info.runtime_services);
-        program::init(info.programs);
+        program::init(info.files.programs);
     }
 
     let (free, total) = {
@@ -136,21 +140,32 @@ unsafe fn start_devices(hardware: &acpi::Hardware) -> Result<(), &'static str> {
             Ok(()) => println!("timer: {} ticks per second", timer::TICKS_PER_SECOND),
             Err(problem) => println!("timer: none, {problem}"),
         }
-        let keyboard = interrupts::connect(hardware, hardware.keyboard, interrupts::KEYBOARD)
-            .and_then(|()| keyboard::init());
-        match keyboard {
-            Ok(()) => println!("keyboard: ready"),
-            Err(problem) => println!("keyboard: none, {problem}"),
+        // Bytes from before that would keep new ones from causing interrupts.
+        let connect = |line, vector| interrupts::connect(hardware, line, vector);
+        let keyboard = connect(hardware.keyboard, interrupts::KEYBOARD);
+        let mouse = connect(hardware.mouse, interrupts::MOUSE);
+        let devices = ps2::init();
+        for (name, device) in [
+            ("keyboard", keyboard.and(devices.keyboard)),
+            ("mouse", mouse.and(devices.mouse)),
+        ] {
+            match device {
+                Ok(()) => println!("ps/2 {name}: ready"),
+                Err(problem) => println!("ps/2 {name}: none, {problem}"),
+            }
         }
         task::init();
         interrupts::enable();
     }
-    task::add_kernel_task("keyboard", keyboard::run).map_err(|_| "there are too many tasks")?;
+    task::add_kernel_task("ps/2", ps2::run).map_err(|_| "there are too many tasks")?;
     if timer::is_running() {
         // SAFETY: tasks and the timer are running, and this runs once.
         unsafe {
             usb::init();
             disk::init();
+            unofs::init();
+            sound::init();
+            network::init();
         }
     }
     Ok(())
@@ -158,6 +173,8 @@ unsafe fn start_devices(hardware: &acpi::Hardware) -> Result<(), &'static str> {
 
 fn self_test(system: &shell::System) -> ! {
     let shell::System { info, hardware, .. } = system;
+    assert_eq!(log::is_splashing(), info.framebuffer.is_some());
+    log::end_splash();
     cpu::self_test();
     println!("test: exceptions ok");
     frames::self_test(&mut FRAMES.lock());
@@ -172,14 +189,23 @@ fn self_test(system: &shell::System) -> ! {
     cpu::timer::self_test(hardware.pm_timer);
     println!("test: timer ok");
     keyboard::self_test();
-    println!("test: keyboard ok");
+    mouse::self_test();
+    ps2::self_test();
+    println!("test: input ok");
     smbios::self_test();
     firmware::self_test();
     println!("test: firmware ok");
+    checksum::self_test();
     usb::self_test();
     println!("test: usb ok");
     disk::self_test();
     println!("test: disks ok");
+    unofs::self_test();
+    println!("test: unoFS ok");
+    sound::self_test();
+    println!("test: sound ok");
+    network::self_test();
+    println!("test: network ok");
     program::self_test();
     println!("test: programs ok");
     shell::self_test(system);

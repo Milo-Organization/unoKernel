@@ -7,7 +7,10 @@
 use core::arch::asm;
 use core::hint::black_box;
 use core::sync::atomic::AtomicU64;
-use uno::{BLOCK_SIZE, Ending, Error, PAGE_SIZE, Program, abi, call, storage};
+use uno::files::{self, MAX_PATH};
+use uno::mouse::{self, Mouse};
+use uno::network::{self, Ipv4Addr};
+use uno::{Ending, Error, PAGE_SIZE, Program, abi, call, sound};
 
 uno::program!(main);
 
@@ -25,6 +28,10 @@ fn main(argument: &str) {
             "forever" => loop {
                 core::hint::spin_loop();
             },
+            "check folder" => {
+                let length = files::read("folder/moved", 4000, &mut [0; 5]);
+                uno::exit(length.map_or(1, |length| length as u32));
+            }
             "argument test" => uno::exit(argument.len() as u32),
             "read-null" => read(0),
             // The kernel stays below 4 GiB, where 1 MiB is always memory.
@@ -75,7 +82,8 @@ fn test_everything() {
     test_memory();
     test_bad_arguments();
     test_programs();
-    test_storage();
+    test_files();
+    test_devices();
 
     let start = uno::uptime();
     uno::sleep(50);
@@ -159,6 +167,15 @@ fn test_bad_arguments() {
         .end as u64;
     let unmapped = end + (1 << 30);
     let (kernel, last) = (0x10_0000, u64::MAX - 4);
+    let path = "/x".as_ptr() as u64;
+    let transfer = |number: u64, address: u64, length: u64| {
+        let transfer = abi::Transfer {
+            path: [path, 2],
+            offset: 0,
+            data: [address, length],
+        };
+        try_call(number, [&raw const transfer as u64, 0, 0, 0])
+    };
 
     for address in [0, kernel, unmapped, 1 << 47, 1 << 63, last] {
         let result = try_call(abi::WRITE, [address, 8, 0, 0]);
@@ -166,29 +183,68 @@ fn test_bad_arguments() {
         for arguments in [[address, 1, data, 1], [data, 1, address, 1]] {
             assert!(try_call(abi::START, arguments).is_err(), "{address:#x}");
         }
-        let result = try_call(abi::STORAGE_WRITE, [0, address, 0, 0]);
+        for number in [abi::READ_FILE, abi::WRITE_FILE, abi::MAKE_FOLDER, abi::PLAY] {
+            let result = try_call(number, [address, 1, 0, 0]);
+            assert_eq!(result, Err(Error::BadAddress), "{address:#x}");
+        }
+        for arguments in [[address, 1, data, 1], [path, 1, address, 1]] {
+            let result = try_call(abi::MOVE, arguments);
+            assert_eq!(result, Err(Error::BadAddress), "{address:#x}");
+        }
+        // The path is fine, but the data is not. Nothing may be left of it.
+        let result = transfer(abi::REPLACE_FILE, address, 8);
         assert_eq!(result, Err(Error::BadAddress), "{address:#x}");
+        assert_eq!(files::describe("/x").err(), Some(Error::NotFound));
     }
     for address in [0, kernel, unmapped, last, code, unmapped - 100] {
-        let result = try_call(abi::STORAGE_READ, [0, address, 0, 0]);
+        files::write("/x", &[7; 5000]).expect("there is room");
+        let result = transfer(abi::READ_FILE, address, 8);
+        assert_eq!(result, Err(Error::BadAddress), "{address:#x}");
+        for number in [abi::DESCRIBE, abi::LIST] {
+            let top = b"/";
+            let result = try_call(number, [top.as_ptr() as u64, 1, address, 0]);
+            assert_eq!(result, Err(Error::BadAddress), "{address:#x}");
+        }
+        let result = try_call(abi::GET_FOLDER, [address, 100, 0, 0]);
         assert_eq!(result, Err(Error::BadAddress), "{address:#x}");
     }
     // The start is fine, but the end is not.
-    let result = try_call(abi::STORAGE_WRITE, [0, end - 8, 0, 0]);
-    assert_eq!(result, Err(Error::BadAddress));
+    for (number, address, length) in [
+        (abi::READ_FILE, end - 4999, 5000),
+        (abi::REPLACE_FILE, end - 4999, 5000),
+        (abi::REPLACE_FILE, end - 8, u64::MAX),
+    ] {
+        let result = transfer(number, address, length);
+        assert_eq!(result, Err(Error::BadAddress));
+    }
+    let result = transfer(abi::REPLACE_FILE, end - 8, u64::MAX - end);
+    assert_eq!(result, Err(Error::Full));
+    for count in [u64::MAX, u64::MAX / 4, 1 << 40] {
+        assert!(try_call(abi::PLAY, [end - 4, count, 0, 0]).is_err());
+    }
+    let info = files::describe("/x").expect("the old contents are there");
+    assert_eq!(info.size, 5000);
+    files::remove("/x").expect("it is there");
+    let result = try_call(abi::GET_FOLDER, [end - 8, 0, 0, 0]);
+    assert_eq!(result, Err(Error::BadArgument));
+    let result = files::write("/a\nb", b"");
+    assert_eq!(result, Err(Error::BadName));
 
     let bad_text = [0xFFu8; 4];
     let result = try_call(abi::WRITE, [bad_text.as_ptr() as u64, 4, 0, 0]);
     assert_eq!(result, Err(Error::BadArgument));
     let result = try_call(abi::START, [data, 1 << 40, data, 0]);
     assert_eq!(result, Err(Error::BadArgument));
-    for number in [14, 1000, u64::MAX] {
+    for number in [11, 12, 13, 32, 1000, u64::MAX] {
         assert_eq!(try_call(number, [0; 4]), Err(Error::UnknownCall));
     }
 }
 
+fn start(argument: &str) -> Program {
+    Program::start("test", argument).expect("it can start")
+}
+
 fn test_programs() {
-    let start = |argument| Program::start("test", argument).expect("it can start");
     assert_eq!(start("exit").wait(), Ok(Ending::Exited(7)));
     assert_eq!(start("argument test").wait(), Ok(Ending::Exited(13)));
     assert_eq!(start("read-kernel").wait(), Ok(Ending::Crashed));
@@ -201,17 +257,85 @@ fn test_programs() {
     }
 }
 
-fn test_storage() {
-    let size = storage::size().expect("there is a disk for tests");
-    let mut buffer = [0; BLOCK_SIZE];
-    let pattern: [u8; BLOCK_SIZE] = core::array::from_fn(|i| (i / 3) as u8);
-    storage::write(size - 1, &pattern).expect("the block exists");
-    storage::read(size - 1, &mut buffer).expect("the block exists");
-    assert!(buffer == pattern);
-    storage::write(size - 1, &[0; BLOCK_SIZE]).expect("the block exists");
-    for block in [size, u64::MAX] {
-        let result = storage::read(block, &mut buffer);
-        assert_eq!(result, Err(Error::BadArgument));
-        assert_eq!(storage::write(block, &buffer), Err(Error::BadArgument));
+fn test_files() {
+    let mut buffer = [0; MAX_PATH];
+    assert_eq!(files::folder(&mut buffer), "/");
+    assert_eq!(files::set_folder("/nowhere"), Err(Error::NotFound));
+    files::set_folder("tests").expect("the kernel made this");
+    assert_eq!(files::folder(&mut buffer), "/tests");
+
+    // It is not a multiple of the size of a block, and does not start at one.
+    let data = uno::allocate(5).expect("there is memory");
+    let data = &mut data[100..17_000];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = (i / 3 + i / 1000) as u8;
     }
+    files::write("data", data).expect("there is room");
+    let copy = uno::allocate(5).expect("there is memory");
+    assert_eq!(files::read("/tests/DATA", 0, copy), Ok(data.len()));
+    assert!(copy[..data.len()] == *data && copy[data.len()..].iter().all(|&b| b == 0));
+    assert_eq!(files::read("data", 5000, &mut copy[..7000]), Ok(7000));
+    assert!(copy[..7000] == data[5000..12_000]);
+    files::write_at("data", 4000, b"changed").expect("it is there");
+    files::append("data", b"more").expect("it is there");
+    assert_eq!(files::read("data", 3999, &mut copy[..9]), Ok(9));
+    assert_eq!(copy[1..8], *b"changed");
+    let end = data.len() as u64;
+    assert_eq!(files::read("data", end, copy), Ok(4));
+    assert_eq!(copy[..4], *b"more");
+    assert_eq!(files::read("data", u64::MAX, copy), Ok(0));
+
+    files::make_folder("folder").expect("there is room");
+    files::move_to("data", "folder/moved").expect("it is there");
+    let info = files::describe("folder/moved").expect("it is there");
+    assert_eq!((info.name(), info.size), ("moved", end + 4));
+    assert!(!info.is_folder() && info.changed > 1_767_225_600);
+    assert!(files::describe("/").is_ok_and(|top| top.is_folder()));
+    let mut list = files::list("folder");
+    let first = list.next().and_then(Result::ok);
+    assert_eq!(first.map(|first| first.size), Some(end + 4));
+    assert!(list.next().is_none());
+    assert_eq!(
+        files::list("data").next().map(|r| r.err()),
+        Some(Some(Error::NotFound))
+    );
+    assert_eq!(files::remove("folder"), Err(Error::NotEmpty));
+
+    // Other programs start in the same folder.
+    assert_eq!(start("check folder").wait(), Ok(Ending::Exited(5)));
+    files::remove("folder/moved").expect("it is there");
+    files::remove("folder").expect("it is empty");
+    let (total, free) = files::space().expect("there is a disk");
+    assert!(0 < free && free < total);
+    let result = try_call(abi::SPACE, [2, 0, 0, 0]);
+    assert_eq!(result, Err(Error::BadArgument));
+}
+
+fn test_devices() {
+    let volume = sound::volume().expect("there is a sound card");
+    assert_eq!(
+        sound::set_volume(101).err(),
+        None,
+        "it gets as loud as it can"
+    );
+    assert_eq!(sound::volume(), Ok(100));
+    sound::set_volume(0).expect("there is a sound card");
+    assert_eq!(sound::play(&[[1000, -1000]; 1000]), Ok(()));
+    sound::set_volume(volume).expect("there is a sound card");
+
+    let (width, height) = uno::screen_size();
+    assert!(width >= 640 && height >= 480);
+    // Nobody moves it in the tests.
+    let known = mouse::read_within(Mouse::default(), 0).expect("it starts in the middle");
+    assert!(u32::from(known.x) < width && u32::from(known.y) < height);
+    assert_eq!(mouse::read_within(known, 20), Err(Error::TimedOut));
+
+    let router = Ipv4Addr::new(10, 0, 2, 2);
+    assert_eq!(network::look_up("10.0.2.2"), Ok(router));
+    assert_eq!(network::own_address(), Ok(Ipv4Addr::new(10, 0, 2, 15)));
+    assert!(network::ping(router, 2000).is_ok_and(|time| time > 0));
+    let result = network::ping(Ipv4Addr::UNSPECIFIED, 0);
+    assert_eq!(result, Err(Error::BadArgument));
+    let result = try_call(abi::PING, [1 << 32, 0, 0, 0]);
+    assert_eq!(result, Err(Error::BadArgument));
 }

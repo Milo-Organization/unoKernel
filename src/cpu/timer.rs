@@ -2,7 +2,7 @@
 
 use super::interrupts::{self, read_apic, write_apic};
 use super::port;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const TICKS_PER_SECOND: u64 = 100;
 
@@ -16,6 +16,10 @@ const DIVIDE_BY_16: u32 = 0b0011;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// What the APIC's timer counts down from for each tick.
+static PERIOD: AtomicU32 = AtomicU32::new(1);
+/// The latest time that `microseconds` returned.
+static LATEST: AtomicU64 = AtomicU64::new(0);
 
 /// Without a timer nothing can take turns on the CPU, or give up on a device.
 pub fn is_running() -> bool {
@@ -30,6 +34,30 @@ pub fn tick() {
 /// Time since the timer started.
 pub fn milliseconds() -> u64 {
     TICKS.load(Ordering::Relaxed) * 1000 / TICKS_PER_SECOND
+}
+
+/// The same, but more exact. It never goes back.
+pub fn microseconds() -> u64 {
+    const TICK: u64 = 1_000_000 / TICKS_PER_SECOND;
+    if !is_running() {
+        return 0;
+    }
+    loop {
+        let ticks = TICKS.load(Ordering::Relaxed);
+        // SAFETY: the timer runs, so the local APIC is ready.
+        let left = unsafe { read_apic(interrupts::TIMER_COUNT) };
+        // A tick in between would make it unclear which one the count is from.
+        if ticks == TICKS.load(Ordering::Relaxed) {
+            let period = PERIOD.load(Ordering::Relaxed);
+            let passed = u64::from(period.saturating_sub(left));
+            let mut now = ticks * TICK + passed * TICK / u64::from(period);
+            if now < LATEST.load(Ordering::Relaxed) {
+                // The count has started over, but its interrupt is yet to come.
+                now += TICK;
+            }
+            return now.max(LATEST.fetch_max(now, Ordering::Relaxed));
+        }
+    }
 }
 
 /// Waits by watching the power management timer, and returns how many of its
@@ -80,6 +108,7 @@ pub unsafe fn init(pm_timer: Option<u16>) -> Result<(), &'static str> {
             interrupts::TIMER_VECTOR,
             PERIODIC | interrupts::TIMER as u32,
         );
+        PERIOD.store(period, Ordering::Relaxed);
         write_apic(interrupts::TIMER_START, period);
     }
     RUNNING.store(true, Ordering::Relaxed);
@@ -96,4 +125,28 @@ pub fn self_test(pm_timer: Option<u16>) {
         ticks.abs_diff(TICKS_PER_SECOND) <= 2,
         "expected {TICKS_PER_SECOND} ticks in a second, but got {ticks}"
     );
+
+    let before = microseconds();
+    wait_pm_timer(port, PM_TIMER_SPEED as u32 / 500).expect("the timer runs");
+    let passed = microseconds() - before;
+    assert!((1900..3000).contains(&passed), "2 ms took {passed} us");
+    let mut last = 0;
+    for _ in 0..10_000 {
+        let now = microseconds();
+        assert!(now >= last, "{now} came after {last}");
+        last = now;
+    }
+
+    // The count starts over in this time, but nobody counts the tick.
+    super::disable_interrupts();
+    let start = last;
+    for _ in 0..24 {
+        wait_pm_timer(port, PM_TIMER_SPEED as u32 / 2000).expect("the timer runs");
+        let now = microseconds();
+        assert!(now >= last, "{now} came after {last}");
+        last = now;
+    }
+    // SAFETY: they were on before.
+    unsafe { interrupts::enable() };
+    assert!(last - start > 9000, "12 ms took {} us", last - start);
 }

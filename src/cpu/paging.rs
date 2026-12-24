@@ -7,9 +7,9 @@
 use super::context::VectorRegisters;
 use super::registers;
 use crate::abi::Error;
-use crate::frames::{FRAME_SIZE, Frame, FrameAllocator};
-use crate::sync::SpinLock;
-use crate::uefi::{BootInfo, Firmware, MemoryKind};
+use crate::boot::uefi::{BootInfo, Firmware, MemoryKind};
+use crate::memory::frames::{FRAME_SIZE, Frame, FrameAllocator};
+use crate::util::sync::SpinLock;
 use core::arch::asm;
 use core::ops::Range;
 use core::ptr;
@@ -579,16 +579,20 @@ fn build(
 
     // The kernel's own sections go first, because the first mapping wins.
     for section in super::image::sections() {
-        // SAFETY: nobody uses this address space yet.
-        unsafe {
-            space.map(
-                section.start,
-                section.start,
-                section.size,
-                section.access,
-                Caching::Normal,
-                frames,
-            )?;
+        // One page at a time, because a large page could not lose the part that
+        // is the guard page of a stack.
+        for page in (section.start..section.start + section.size).step_by(FRAME_SIZE as usize) {
+            // SAFETY: nobody uses this address space yet.
+            unsafe {
+                space.map(
+                    page,
+                    page,
+                    FRAME_SIZE,
+                    section.access,
+                    Caching::Normal,
+                    frames,
+                )?;
+            }
         }
     }
     if let Some(screen) = info.framebuffer {
@@ -738,7 +742,7 @@ pub unsafe fn map_device(
 /// Checks the tables, and that the CPU enforces them.
 pub fn self_test(info: &BootInfo, frames: &mut FrameAllocator) {
     use super::exceptions::{can_execute, can_read, can_write};
-    use crate::sync::BootCell;
+    use crate::util::sync::BootCell;
 
     static CONSTANT: u64 = 5;
     /// The machine code for "return", in memory that is not for code.
