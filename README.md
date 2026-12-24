@@ -179,7 +179,7 @@ Each of these is for a standard that devices from many makers follow, so it is n
 
 | Devices | Supported | Not yet |
 | --- | --- | --- |
-| Drives | NVMe, SATA (AHCI), USB drives | SD cards, RAID |
+| Drives | NVMe, SATA (AHCI), SD cards (SDHCI), USB drives | RAID |
 | USB | xHCI controllers, which most PCs since about 2015 have, and hubs | Older controllers |
 | Keyboards and mice | USB and PS/2 | Touchpads that use I2C |
 | Sound | Intel HD Audio, which most PCs have | USB and Bluetooth sound, microphones |

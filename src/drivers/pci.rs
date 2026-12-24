@@ -63,7 +63,7 @@ impl Device {
         unsafe { port::write_u32(ADDRESS, address) };
     }
 
-    fn read(&self, offset: u8) -> u32 {
+    pub fn read(&self, offset: u8) -> u32 {
         self.select(offset);
         // SAFETY: reading the settings has no side effects.
         unsafe { port::read_u32(DATA) }
