@@ -4,3 +4,20 @@ Copyright 2026 Milo Organization
 This product includes software from unoKernel, the kernel used in the
 miloOS project, developed by Milo Organization
 (https://github.com/Milo-Organization/unoKernel).
+
+What the registers and messages of the Intel AX200 Wi-Fi card mean was learned
+from the driver iwx of OpenBSD (Copyright Stefan Sperling and others, under the
+ISC license) and the driver iwlwifi of Linux (Copyright Intel Corporation). The
+code of unoKernel is its own.
+
+The library for programs includes changed parts of these, which README.md in
+assets/fonts and assets/icons describes:
+- Google Sans Flex, Copyright 2015 Google LLC, and JetBrains Mono, Copyright 2020
+  The JetBrains Mono Project Authors, under the SIL Open Font License 1.1
+  (assets/fonts/OFL.txt)
+- Material Symbols Rounded by Google, under the Apache License 2.0
+
+The list of roots in programs/assets/roots.bin, which the library uses to check
+secure connections, is made from the list of trusted roots by Mozilla and its
+contributors. It is under the Mozilla Public License 2.0
+(https://mozilla.org/MPL/2.0/), and tools/make-roots.py makes it.

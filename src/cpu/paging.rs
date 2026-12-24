@@ -34,6 +34,9 @@ const FOR_PROGRAMS: u64 = 1 << 2;
 /// Both bits together turn caching off.
 const UNCACHED: u64 = 1 << 3 | 1 << 4;
 const LARGE: u64 = 1 << 7;
+/// The CPU ignores this bit. The page does not belong to the program that it is
+/// in, so it stays when that ends.
+const BORROWED: u64 = 1 << 9;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 /// Picks the write-combining memory type that `init` sets up. Which bit does
@@ -43,6 +46,8 @@ const COMBINE_LARGE: u64 = 1 << 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
+    /// Programs cannot use the page at all, but nothing else goes there either.
+    Nothing,
     ReadOnly,
     ReadWrite,
     Execute,
@@ -91,6 +96,8 @@ pub struct AddressSpace {
     root: u64,
     /// 4, or 5 if the firmware turned on 57-bit addresses.
     levels: u32,
+    /// How many pages belong to the program in it.
+    own_pages: u64,
 }
 
 impl AddressSpace {
@@ -99,6 +106,7 @@ impl AddressSpace {
         Ok(Self {
             root: new_table(frames)?,
             levels,
+            own_pages: 0,
         })
     }
 
@@ -295,6 +303,7 @@ impl AddressSpace {
         let space = Self {
             root: copy(kernel.root)?,
             levels: kernel.levels,
+            own_pages: 0,
         };
         if space.levels == 5 {
             // Everything we use is behind one entry, so it needs its own copy.
@@ -334,26 +343,110 @@ impl AddressSpace {
         self.set(address, 1, entry, frames).inspect_err(|_| {
             // SAFETY: the page is ours, and did not end up anywhere.
             frames.free(unsafe { Frame::from_address(page) });
-        })
+        })?;
+        self.own_pages += 1;
+        Ok(())
     }
 
-    /// Takes back a page that the program could write to. The program has to be the
-    /// one that is running, because only this processor forgets the page.
-    pub fn remove_program_page(
+    /// The memory that belongs to the program, in bytes. What others lend it does not
+    /// count.
+    pub fn own_memory(&self) -> u64 {
+        self.own_pages * FRAME_SIZE
+    }
+
+    /// Lets a program use a page that belongs to something else.
+    pub fn lend_page(
         &mut self,
         address: u64,
+        physical: u64,
         frames: &mut FrameAllocator,
     ) -> Result<(), MapError> {
-        self.look_up(address)
-            .filter(|page| PROGRAMS.contains(&address) && page.access == Access::ReadWrite)
-            .ok_or(MapError::NotMapped)?;
-        // SAFETY: the memory belongs to the program, which does not want it any
-        // more. Each page has a frame of its own.
+        if !(address | physical).is_multiple_of(FRAME_SIZE) {
+            return Err(MapError::Misaligned);
+        }
+        if !PROGRAMS.contains(&address) {
+            return Err(MapError::OutOfRange);
+        }
+        let entry = physical | BORROWED | flags(Access::ReadWrite, Caching::Normal, 0);
+        self.set(address, 1, entry, frames)
+    }
+
+    /// Does this page belong to the program that it is in?
+    pub fn owns_page(&self, address: u64) -> bool {
+        self.program_entry(address)
+            // SAFETY: the entry is in one of our tables.
+            .is_some_and(|entry| unsafe { entry.read_volatile() } & BORROWED == 0)
+    }
+
+    /// The entry for a page of a program, if there is one.
+    fn program_entry(&self, address: u64) -> Option<*mut u64> {
+        let page = Some(address).filter(|address| PROGRAMS.contains(address));
+        self.find(page?).map(|(entry, _)| entry)
+    }
+
+    /// Changes what a program can do with one of its pages. Processors can still
+    /// know the page as it was, see `task::forget_pages`.
+    pub fn protect_page(&mut self, address: u64, access: Access) -> Result<(), MapError> {
+        let entry = self.program_entry(address).ok_or(MapError::NotMapped)?;
+        // SAFETY: the page belongs to the program, and the kernel never depends
+        // on what is in it.
         unsafe {
-            let page = self.unmap(address)?;
-            frames.free(Frame::from_address(page));
+            let page = entry.read_volatile() & (ADDRESS | BORROWED);
+            let shared = match access {
+                Access::Nothing => 0,
+                _ => FOR_PROGRAMS,
+            };
+            entry.write_volatile(page | shared | flags(access, Caching::Normal, 0));
+            asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
         }
         Ok(())
+    }
+
+    /// Takes a page away from the program, and returns its memory.
+    /// Other processors can still know the page, see `task::forget_pages`. Until
+    /// then, nothing else may use the memory.
+    pub fn remove_program_page(&mut self, address: u64) -> Result<u64, MapError> {
+        self.program_entry(address).ok_or(MapError::NotMapped)?;
+        let is_own = self.owns_page(address);
+        // SAFETY: the memory belongs to the program, which does not want it any
+        // more, or to something that knows about this.
+        let page = unsafe { self.unmap(address) }?;
+        self.own_pages -= u64::from(is_own);
+        Ok(page)
+    }
+
+    /// Finds addresses in a range that nothing is mapped at.
+    pub fn find_free(&self, range: Range<u64>, size: u64) -> Option<u64> {
+        let mut start = range.start;
+        let mut end = start;
+        while end - start < size {
+            if size > range.end.checked_sub(start)? {
+                return None;
+            }
+            match self.free_until(end) {
+                Some(next) => end = next,
+                None => {
+                    end += FRAME_SIZE;
+                    start = end;
+                }
+            }
+        }
+        Some(start)
+    }
+
+    /// Where the tables have the next entry, if nothing is mapped at an address.
+    fn free_until(&self, address: u64) -> Option<u64> {
+        let mut table = self.root;
+        for level in (1..=self.levels).rev() {
+            // SAFETY: `table` is one of our tables, which are identity mapped.
+            let value = unsafe { entry_of(table, address, level).read_volatile() };
+            if value & PRESENT == 0 {
+                let size = FRAME_SIZE << (9 * (level - 1));
+                return Some((address / size + 1) * size);
+            }
+            table = value & ADDRESS;
+        }
+        None
     }
 
     /// Frees everything that belongs to the program, and the tables themselves.
@@ -368,6 +461,9 @@ impl AddressSpace {
                 return;
             }
             let address = entry & ADDRESS;
+            if level == 0 && entry & BORROWED != 0 {
+                return;
+            }
             // SAFETY: the caller promises that these are ours. Programs never
             // have large pages, so level 1 is always the end.
             unsafe {
@@ -422,7 +518,7 @@ impl AddressSpace {
         self.visit_program(
             address,
             buffer.len(),
-            |_| true,
+            |access| access != Access::Nothing,
             |from, done, length| {
                 // SAFETY: the page belongs to the program, which is not running, and
                 // `done + length` never goes past the end of the buffer.
@@ -467,6 +563,7 @@ impl AddressSpace {
         Some(Mapping {
             physical: (value & ADDRESS & !(size - 1)) + address % size,
             access: match (value & WRITABLE != 0, value & NO_EXECUTE == 0) {
+                _ if PROGRAMS.contains(&address) && value & FOR_PROGRAMS == 0 => Access::Nothing,
                 (true, true) => Access::Everything,
                 (true, false) => Access::ReadWrite,
                 (false, true) => Access::Execute,
@@ -485,7 +582,7 @@ impl AddressSpace {
 
 fn flags(access: Access, caching: Caching, combine: u64) -> u64 {
     let access = match access {
-        Access::ReadOnly => NO_EXECUTE,
+        Access::Nothing | Access::ReadOnly => NO_EXECUTE,
         Access::ReadWrite => WRITABLE | NO_EXECUTE,
         Access::Execute => 0,
         Access::Everything => WRITABLE,
@@ -529,6 +626,16 @@ static FIRMWARE_ROOT: AtomicU64 = AtomicU64::new(0);
 /// Physical address of the kernel's top table.
 pub fn kernel_root() -> u64 {
     KERNEL_SPACE.lock().as_ref().map_or(0, |space| space.root)
+}
+
+/// Makes this processor forget which pages it has used.
+pub fn forget_pages() {
+    // SAFETY: loading the same address space again has no other effect. The
+    // kernel does not mark pages as global.
+    unsafe {
+        asm!("mov {root}, cr3", "mov cr3, {root}", root = out(reg) _,
+            options(nostack, preserves_flags));
+    }
 }
 
 /// Leaves the address space of a program.
@@ -755,6 +862,7 @@ pub unsafe fn prepare_start(
     let mut space = AddressSpace {
         root: FIRMWARE_ROOT.load(Ordering::Relaxed),
         levels: paging_levels(),
+        own_pages: 0,
     };
     // SAFETY: only the firmware uses that address space, and it is not running.
     // The page for the table is free.
@@ -817,6 +925,38 @@ pub unsafe fn map_device(
 }
 
 /// Checks the tables, and that the CPU enforces them.
+/// Makes memory that the firmware uses available, whether that is real memory or
+/// a device. Refuses memory that belongs to the kernel or to programs.
+///
+/// # Safety
+/// The caller has to know what is there. `init` must have run.
+pub unsafe fn map_for_firmware(
+    address: u64,
+    size: u64,
+    frames: &mut FrameAllocator,
+) -> Result<(), MapError> {
+    let last = address.checked_add(size - 1).ok_or(MapError::OutOfRange)?;
+    for address in [address, last] {
+        let page = address / FRAME_SIZE * FRAME_SIZE;
+        let is_ours = frames.owns(page)
+            || super::image::sections()
+                .any(|section| (section.start..section.start + section.size).contains(&page));
+        if is_ours || page == 0 {
+            return Err(MapError::OutOfRange);
+        }
+        let mapping = KERNEL_SPACE
+            .lock()
+            .as_ref()
+            .and_then(|space| space.look_up(page));
+        // Tables and other data of the firmware are there from the start.
+        if mapping.is_none_or(|mapping| mapping.access != Access::ReadWrite) {
+            // SAFETY: the caller's promise covers this.
+            unsafe { map_device(page, FRAME_SIZE, frames)? };
+        }
+    }
+    Ok(())
+}
+
 pub fn self_test(info: &BootInfo, frames: &mut FrameAllocator) {
     use super::exceptions::{can_execute, can_read, can_write};
     use crate::util::sync::BootCell;

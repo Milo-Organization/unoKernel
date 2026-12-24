@@ -1,5 +1,6 @@
 //! Text output on the first serial port (COM1), at 115200 baud.
 
+use crate::cpu::context;
 use crate::cpu::port::{read_u8, write_u8};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -16,8 +17,11 @@ static PRESENT: AtomicBool = AtomicBool::new(false);
 pub fn init() {
     // Let the firmware's last byte leave before changing the settings.
     wait_for(TRANSMIT_DONE);
-    // SAFETY: these are the standard COM1 registers; nothing else uses them.
-    let present = unsafe {
+    // The firmware still runs, and looks for input on this port from time to time.
+    // It could take the byte that comes back below, so it has to wait.
+    // SAFETY: these are the standard COM1 registers, which nothing else uses in
+    // the meantime.
+    let present = context::without_interrupts(|| unsafe {
         write_u8(COM1 + 1, 0x00); // no interrupts
         write_u8(COM1 + 3, 0x80); // select the baud rate divisor
         write_u8(COM1, 0x01); // divisor 1: 115200 baud
@@ -30,7 +34,7 @@ pub fn init() {
         let answered = wait_for(DATA_READY) && read_u8(COM1) == 0xAE;
         write_u8(COM1 + 4, 0x0F); // normal mode
         answered
-    };
+    });
     PRESENT.store(present, Ordering::Relaxed);
 }
 

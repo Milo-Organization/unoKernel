@@ -10,15 +10,15 @@ mod dns;
 mod packet;
 pub mod sockets;
 mod tcp;
-// There is no driver for a card yet, only a simulated one in the tests.
-#[cfg(feature = "self-test")]
-mod wifi;
+pub mod tunnel;
+pub mod wifi;
 
 use crate::abi::Error;
-use crate::cpu::{self, timer};
-use crate::drivers::network::{Cards, FRAME_CAPACITY, HardwareAddress};
+use crate::cpu::timer;
+use crate::drivers::network::{Card, Cards, FRAME_CAPACITY, HardwareAddress, ax200};
 use crate::println;
 use crate::process::task;
+use crate::util::random;
 use crate::util::sync::{SpinGuard, SpinLock};
 use core::net::Ipv4Addr;
 use dhcp::{Answer, Lease};
@@ -149,7 +149,9 @@ fn lock() -> SpinGuard<'static, Network> {
 ///
 /// # Safety
 /// Must be called once, with tasks and the timer running.
-pub unsafe fn init() {
+pub unsafe fn init(wifi_firmware: Option<&[u8]>) {
+    // SAFETY: the caller promises the same.
+    unsafe { wifi::init(wifi_firmware) };
     // SAFETY: the caller promises the same.
     let cards = unsafe { Cards::find(|problem| println!("network: {problem}")) };
     let count = cards.all().count();
@@ -196,6 +198,9 @@ impl Network {
     }
 
     fn update_card(&mut self) {
+        let is_in_use = |card: &Card| Some(card.address()) == self.card;
+        let is_wifi = |card: &Card| matches!(card, Card::Wifi(_)) && is_in_use(card);
+        wifi::update(self.cards.all().any(is_wifi));
         self.cards.update();
         let only = self.only_card;
         let is_wanted = |address| only.is_none_or(|only| only == address);
@@ -249,14 +254,8 @@ impl Network {
         self.search_number = self.random();
     }
 
-    /// Different for every device, and every time. Only some processors can make
-    /// it hard to guess.
     fn random(&self) -> u32 {
-        let [a, b, c, d, e, f] = self.card.unwrap_or_default();
-        let device = u64::from_le_bytes([c, d, e, f, a, b, 0, 0]);
-        let mixed = (device ^ timer::microseconds() << 20).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mixed = mixed ^ cpu::random_number().unwrap_or(0);
-        (mixed ^ mixed >> 32) as u32
+        random::number() as u32
     }
 
     fn receive(&mut self, buffer: &mut [u8; FRAME_CAPACITY]) -> Option<usize> {
@@ -273,15 +272,33 @@ impl Network {
         card.is_some_and(|card| card.send(packet.as_slice()))
     }
 
+    /// Is this an address of this device, on any network?
+    fn is_own(&self, address: Ipv4Addr) -> bool {
+        self.config.is_some_and(|config| config.address == address)
+            || self
+                .sockets
+                .tunnel()
+                .is_some_and(|tunnel| tunnel.address == address)
+    }
+
+    /// Names can have other addresses from now on.
+    fn forget_names(&mut self) {
+        self.known_names = dns::Cache::EMPTY;
+    }
+
     /// Sends an IPv4 packet, as soon as it is clear where to.
     fn send_ip(&mut self, to: Ipv4Addr, mut packet: Packet) -> Result<(), Error> {
-        if to.is_loopback() || Some(to) == self.config.map(|config| config.address) {
+        if to.is_loopback() || self.is_own(to) {
             // If there is no room, it is lost, like on any other network.
             if self.own_count < MAX_OWN {
                 let place = (self.first_own + self.own_count) % MAX_OWN;
                 self.own_packets[place] = packet;
                 self.own_count += 1;
             }
+            return Ok(());
+        }
+        if self.tunnel_to(to).is_some() {
+            self.send_through_tunnel(&packet);
             return Ok(());
         }
         let config = self.config.ok_or(Error::NoNetwork)?;
@@ -424,7 +441,7 @@ impl Network {
             if let Some(old) = self.config.filter(|old| old.address != config.address) {
                 self.sockets.leave_address(old.address);
             }
-            self.known_names = dns::Cache::EMPTY;
+            self.forget_names();
             self.config = Some(config);
             self.neighbors = [None; MAX_NEIGHBORS];
             self.waiting = None;
@@ -449,6 +466,13 @@ impl Network {
                 if packet.from.is_loopback() || packet.to.is_loopback() {
                     return None;
                 }
+                // Nobody else may pretend to be in the tunnel.
+                if [packet.from, packet.to]
+                    .iter()
+                    .any(|&a| self.tunnel_to(a).is_some())
+                {
+                    return None;
+                }
                 self.handle_ip(from, &packet)
             }
             _ => None,
@@ -456,8 +480,7 @@ impl Network {
     }
 
     fn handle_ip(&mut self, sender: HardwareAddress, packet: &Received) -> Option<()> {
-        let own = self.config.map(|config| config.address);
-        let is_ours = packet.to.is_loopback() || Some(packet.to) == own;
+        let is_ours = packet.to.is_loopback() || self.is_own(packet.to);
         match packet.protocol {
             UDP => self.handle_udp(packet),
             TCP if is_ours => self.handle_tcp(packet),
@@ -532,15 +555,18 @@ impl Network {
         }
         match *content.first()? {
             QUESTION => {
-                let config = self.config?;
-                let from = (self.card?, config.address);
+                let from = (self.card.unwrap_or_default(), packet.to);
                 let mut answer = Packet::ip(from, packet.from, ICMP, content);
                 answer.set_receiver(sender);
                 let content = &mut answer.bytes[14 + 20..][..content.len()];
                 content[..4].copy_from_slice(&[ANSWER, 0, 0, 0]);
                 let sum = checksum([content]);
                 content[2..4].copy_from_slice(&sum.to_be_bytes());
-                self.send(&answer);
+                if self.tunnel_to(packet.from).is_some() {
+                    self.send_through_tunnel(&answer);
+                } else {
+                    self.send(&answer);
+                }
             }
             ANSWER if u16_at(content, 4)? == ECHO_ID => {
                 let number = u16_at(content, 6)?;
@@ -662,12 +688,13 @@ pub fn ping(to: Ipv4Addr, timeout: u64) -> Result<u64, Error> {
         return Err(Error::BadArgument);
     }
     let until = timer::milliseconds().saturating_add(timeout.min(60_000));
-    let config = wait_for_config(until)?;
-    if to == config.address {
-        return Ok(0);
-    }
+    wait_for_config(until)?;
     let (place, start) = {
         let mut network = lock();
+        if network.is_own(to) {
+            return Ok(0);
+        }
+        let own = network.own_address_for(to)?;
         let place = network.echoes.iter().position(Option::is_none);
         let place = place.ok_or(Error::TooManyTasks)?;
         let number = network.new_number();
@@ -683,7 +710,7 @@ pub fn ping(to: Ipv4Addr, timeout: u64) -> Result<u64, Error> {
         content[8..].copy_from_slice(b"unoKernel says hello to everyone");
         let sum = checksum([&content]);
         content[2..4].copy_from_slice(&sum.to_be_bytes());
-        let from = (network.card.unwrap_or_default(), config.address);
+        let from = (network.card.unwrap_or_default(), own);
         let start = timer::microseconds();
         if let Err(error) = network.send_ip(to, Packet::ip(from, to, ICMP, &content)) {
             network.echoes[place] = None;
@@ -717,6 +744,15 @@ pub fn look_up(name: &str) -> Result<Ipv4Addr, Error> {
     let now = timer::milliseconds();
     if let Some(address) = lock().known_names.find(&question, now) {
         return Ok(address);
+    }
+    let tunnel = lock().sockets.tunnel().filter(|tunnel| tunnel.knows(name));
+    if let Some(tunnel) = tunnel {
+        let answer;
+        (answer, question) = ask_server(question, tunnel.name_server, tunnel.address)?;
+        // Others may know names without a dot as well.
+        if answer.is_ok() || name.trim_end_matches('.').contains('.') {
+            return answer.map(|answer| answer.address);
+        }
     }
     if config.name_servers == [None; 2] {
         return Err(Error::NoNetwork);
@@ -832,15 +868,19 @@ pub fn print_all() {
     for name_server in config.name_servers.iter().flatten() {
         println!("  name server  {name_server}");
     }
+    if let Some(tunnel) = network.sockets.tunnel() {
+        let length = tunnel.mask.to_bits().leading_ones();
+        println!("  tunnel       {}/{length}", tunnel.address);
+    }
 }
 
-pub fn self_test() {
+pub fn self_test(wifi_firmware: Option<&[u8]>) {
     packet::self_test();
     dhcp::self_test();
     dns::self_test();
     buffer::self_test();
     tcp::self_test();
-    #[cfg(feature = "self-test")]
+    ax200::simulated::self_test(wifi_firmware);
     wifi::self_test();
 
     // The virtual machine has cards of all kinds, on networks of their own.
@@ -875,6 +915,7 @@ pub fn self_test() {
     assert_eq!(look_up("10.0.2.2"), Ok(router));
     assert_eq!(look_up("not a name"), Err(Error::BadArgument));
     test_answers();
+    tunnel::self_test();
     lock().only_card = None;
 }
 

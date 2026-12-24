@@ -30,6 +30,68 @@ pub struct Hardware {
     pub processors: Processors,
     /// I/O port of a clock that always runs at the same speed.
     pub pm_timer: Option<u16>,
+    pub power: Option<PowerRegisters>,
+    pub programs: Programs,
+}
+
+/// I/O ports for the power button, and for events from other hardware. A port of
+/// zero does not exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerRegisters {
+    /// Writing the value to the port makes the firmware leave all of this to the
+    /// kernel.
+    pub command: u16,
+    pub take_over: u8,
+    /// Both have the same events, but each piece of hardware only uses one.
+    pub events: [u16; 2],
+    /// How far behind them the ports are that turn events on.
+    pub wanted_events: u16,
+    pub control: u16,
+    /// One bit for each kind of event, with their number of bytes and the number
+    /// of the first one.
+    pub general: [(u16, u8, u8); 2],
+    /// The power button is among the events, not a device of its own.
+    pub has_button: bool,
+}
+
+const MAX_PROGRAMS: usize = 64;
+
+/// The tables with code in them. The first one is the most important one.
+#[derive(Clone, Copy)]
+pub struct Programs {
+    tables: [(u64, u64); MAX_PROGRAMS],
+    count: usize,
+    /// They use numbers with 64 bits.
+    pub has_long_numbers: bool,
+}
+
+impl Programs {
+    const NONE: Self = Self {
+        tables: [(0, 0); MAX_PROGRAMS],
+        count: 0,
+        has_long_numbers: true,
+    };
+
+    fn add(&mut self, table: Table) {
+        if let Some(place) = self.tables.get_mut(self.count) {
+            *place = (table.address, table.length);
+            self.count += 1;
+        }
+    }
+
+    /// The code in each table. The memory map keeps their memory reserved, so it
+    /// stays there for as long as the kernel runs.
+    pub fn code(&self) -> impl Iterator<Item = &'static [u8]> {
+        const HEADER: u64 = 36;
+        self.tables[..self.count].iter().map(|&(address, length)| {
+            // SAFETY: `Table::at` checked that there is a table, and nobody
+            // writes to it.
+            unsafe {
+                let start = (address + HEADER) as *const u8;
+                core::slice::from_raw_parts(start, (length - HEADER) as usize)
+            }
+        })
+    }
 }
 
 /// All processors, counting every thread.
@@ -116,29 +178,74 @@ impl Table {
 pub unsafe fn read_hardware(root: u64) -> Result<Hardware, &'static str> {
     // SAFETY: the caller promises that these are the firmware's tables.
     let directory = unsafe { Table::at(read(root + 24))? };
-    let find = |name: &[u8; 4]| {
+    let find_all = |name: &'static [u8; 4]| {
         (36..directory.length)
             .step_by(8)
             .filter_map(|offset| directory.get::<u64>(offset))
             .filter(|&address| address != 0)
             // SAFETY: as above.
-            .find(|&address| unsafe { read::<[u8; 4]>(address) } == *name)
+            .filter(|&address| unsafe { read::<[u8; 4]>(address) } == *name)
     };
+    let find = |name| find_all(name).next();
 
     let interrupts = find(b"APIC").ok_or("ACPI does not list interrupt controllers")?;
     // SAFETY: as above.
     let (io_apics, [keyboard, mouse], processors) =
         parse_interrupts(unsafe { Table::at(interrupts)? });
-    let pm_timer = find(b"FACP")
+    let fixed = find(b"FACP")
         // SAFETY: as above.
-        .and_then(|address| unsafe { Table::at(address) }.ok())
-        .and_then(parse_pm_timer);
+        .and_then(|address| unsafe { Table::at(address) }.ok());
+    let mut programs = Programs::NONE;
+    let first = fixed.and_then(|fixed| {
+        let long = fixed.get::<u64>(140).filter(|&address| address != 0);
+        long.or_else(|| fixed.get::<u32>(40).map(u64::from))
+    });
+    // SAFETY: as above.
+    let first = first
+        .filter(|&address| address != 0)
+        .map(|address| unsafe { Table::at(address) });
+    // Without the first one, the others make no sense.
+    if let Some(Ok(first)) = first {
+        programs.has_long_numbers = first.get::<u8>(8) >= Some(2);
+        programs.add(first);
+        // SAFETY: as above.
+        let more = find_all(b"SSDT").filter_map(|address| unsafe { Table::at(address) }.ok());
+        more.for_each(|table| programs.add(table));
+    }
     Ok(Hardware {
         io_apics,
         keyboard,
         mouse,
         processors,
-        pm_timer,
+        pm_timer: fixed.and_then(parse_pm_timer),
+        power: fixed.and_then(parse_power),
+        programs,
+    })
+}
+
+fn parse_power(table: Table) -> Option<PowerRegisters> {
+    const HAS_NO_REGISTERS: u32 = 1 << 20;
+    const BUTTON_IS_DEVICE: u32 = 1 << 4;
+
+    let flags = table.get::<u32>(112)?;
+    if flags & HAS_NO_REGISTERS != 0 {
+        return None;
+    }
+    let port = |offset| u16::try_from(table.get::<u32>(offset)?).ok();
+    let [first, second] = [(80, 92, None), (84, 93, table.get::<u8>(94))];
+    let general = [first, second].map(|(offset, length, base)| {
+        // Half of the length is for the bits, and the other half turns them on.
+        let length = table.get::<u8>(length).unwrap_or(0) / 2;
+        (port(offset).unwrap_or(0), length, base.unwrap_or(0))
+    });
+    Some(PowerRegisters {
+        command: port(48)?,
+        take_over: table.get(52)?,
+        events: [port(56)?, port(60)?],
+        wanted_events: u16::from(table.get::<u8>(88)?) / 2,
+        control: port(64)?,
+        general,
+        has_button: flags & BUTTON_IS_DEVICE == 0,
     })
 }
 

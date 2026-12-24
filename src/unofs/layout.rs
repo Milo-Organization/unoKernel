@@ -11,7 +11,8 @@
 //! Every pointer has the checksum of what it leads to, so damage gets noticed.
 
 use super::path::is_valid_name;
-use crate::abi::{BLOCK_SIZE, MAX_NAME};
+use crate::abi::{BLOCK_SIZE, MAX_NAME, rights};
+use crate::users::User;
 use crate::util::checksum::checksum;
 
 pub type Block = [u8; BLOCK_SIZE];
@@ -78,6 +79,9 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub kind: Kind,
+    pub owner: User,
+    /// What others may do with it, one of `abi::rights`.
+    pub rights: u8,
     /// How many blocks with pointers are on the way to the contents.
     pub levels: u8,
     pub size: u64,
@@ -101,6 +105,8 @@ impl Entry {
     pub const fn new(kind: Kind) -> Self {
         Self {
             kind,
+            owner: User::ROOT,
+            rights: 0,
             levels: 0,
             size: 0,
             changed: 0,
@@ -126,6 +132,17 @@ impl Entry {
         self.kind == Kind::Folder
     }
 
+    /// May someone read the file, or look into the folder?
+    pub fn can_be_seen_by(&self, user: User) -> bool {
+        user == User::ROOT || user == self.owner || self.rights & rights::PRIVATE == 0
+    }
+
+    /// May someone change the file, or what is directly in the folder?
+    pub fn can_be_changed_by(&self, user: User) -> bool {
+        let is_shared = self.rights == rights::SHARED && user != User::NOBODY;
+        user == User::ROOT || user == self.owner || is_shared
+    }
+
     pub fn to_bytes(self) -> [u8; Self::SIZE] {
         let mut data = [0; Self::SIZE];
         data[0] = match self.kind {
@@ -134,6 +151,8 @@ impl Entry {
         };
         data[1] = self.name_length;
         data[2] = self.levels;
+        data[3] = self.rights;
+        data[4..6].copy_from_slice(&self.owner.0.to_le_bytes());
         data[8..16].copy_from_slice(&self.size.to_le_bytes());
         data[16..24].copy_from_slice(&self.changed.to_le_bytes());
         self.contents.write(&mut data[24..32]);
@@ -152,6 +171,9 @@ impl Entry {
         };
         let mut entry = Self {
             kind,
+            // Before there were users, these were zero.
+            owner: User(u16::from_le_bytes([data[4], data[5]])),
+            rights: data[3],
             levels: data[2],
             size: u64_at(data, 8),
             changed: u64_at(data, 16),
@@ -227,6 +249,7 @@ fn u64_at(data: &[u8], offset: usize) -> u64 {
 pub fn self_test() {
     let mut entry = Entry::new(Kind::File).with_name("today.txt");
     (entry.levels, entry.size, entry.changed) = (1, 5000, 1_800_000_000);
+    (entry.owner, entry.rights) = (User(0x102), rights::PRIVATE);
     entry.contents = Pointer {
         block: 77,
         checksum: 88,
@@ -238,6 +261,28 @@ pub fn self_test() {
         let mut data = data;
         data[offset] = value;
         assert_eq!(Entry::from_bytes(&data, false), Err(()), "byte {offset}");
+    }
+
+    let [root, owner, other, nobody] = [User::ROOT, entry.owner, User(1), User::NOBODY];
+    for (rights, seen_by, changed_by) in [
+        (0, [true; 4], [true, true, false, false]),
+        (
+            rights::PRIVATE,
+            [true, true, false, false],
+            [true, true, false, false],
+        ),
+        (rights::SHARED, [true; 4], [true, true, true, false]),
+        // This makes no sense, so the careful one counts.
+        (
+            rights::PRIVATE | rights::SHARED,
+            [true, true, false, false],
+            [true, true, false, false],
+        ),
+    ] {
+        entry.rights = rights;
+        let users = [root, owner, other, nobody];
+        assert_eq!(users.map(|user| entry.can_be_seen_by(user)), seen_by);
+        assert_eq!(users.map(|user| entry.can_be_changed_by(user)), changed_by);
     }
 
     let header = Header {

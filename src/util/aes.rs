@@ -180,7 +180,6 @@ impl Cipher {
     }
 
     /// The opposite of `unwrap`. The first 8 bytes are for the result.
-    #[cfg(feature = "self-test")]
     pub fn wrap(&self, data: &mut [u8]) {
         let (parts, _) = data.as_chunks_mut::<8>();
         let count = parts.len() - 1;

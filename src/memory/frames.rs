@@ -187,6 +187,13 @@ impl FrameAllocator {
         Ok(())
     }
 
+    /// Is this memory for the kernel and programs to use?
+    pub fn owns(&self, address: u64) -> bool {
+        let frame = address / FRAME_SIZE;
+        let word = self.managed.get((frame / 64) as usize);
+        word.is_some_and(|word| word >> (frame % 64) & 1 != 0)
+    }
+
     /// Returns a frame with unspecified contents, or `None` if memory is full.
     pub fn allocate(&mut self) -> Option<Frame> {
         if self.free == 0 {
@@ -203,6 +210,23 @@ impl FrameAllocator {
         let word = self.find(self.low_hint.min(end), end)?;
         self.low_hint = word;
         Some(self.take(word))
+    }
+
+    /// Takes several frames below 4 GiB that follow each other, and returns the
+    /// first one. Each of them can be freed on its own.
+    pub fn allocate_low_block(&mut self, count: usize) -> Option<Frame> {
+        let end = self.used.len().min((LOW_FRAMES / 64) as usize) as u64 * 64;
+        let mut start = FIRST_FRAME;
+        for number in FIRST_FRAME..end {
+            if self.used[(number / 64) as usize] & 1 << (number % 64) != 0 {
+                start = number + 1;
+            } else if number + 1 - start == count as u64 {
+                set_bits(self.used, start..number + 1, true);
+                self.free -= count;
+                return Some(Frame(start * FRAME_SIZE));
+            }
+        }
+        None
     }
 
     /// Finds a word with a free frame. Continuing where the last search ended
@@ -390,6 +414,15 @@ pub fn self_test(frames: &mut FrameAllocator) {
     let low = frames.allocate_low().expect("a low frame is free");
     assert!(low.address() < 1 << 32);
     frames.free(low);
+    // More than one word of a bitmap, and nobody else may have any of it.
+    let block = frames.allocate_low_block(TEST_FRAMES);
+    let block = block.expect("a low block is free").address();
+    assert!(block + TEST_FRAMES as u64 * FRAME_SIZE <= 1 << 32);
+    assert_eq!(frames.free_frames(), free - TEST_FRAMES);
+    for number in 0..TEST_FRAMES as u64 {
+        assert_eq!(frames.release(block + number * FRAME_SIZE), Ok(()));
+    }
+    assert!(frames.allocate_low_block(1 << 20).is_none());
     (frames.hint, frames.low_hint) = hints;
     assert_eq!(frames.free_frames(), free);
 }

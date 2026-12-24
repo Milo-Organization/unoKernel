@@ -9,26 +9,32 @@
 
 mod abi;
 mod boot;
+mod clock;
 mod console;
 mod cpu;
 mod drivers;
+mod fat;
+mod files;
 mod input;
+mod install;
 mod memory;
 mod network;
+mod power;
 mod process;
 mod shell;
 mod unofs;
+mod users;
 mod util;
 
 use boot::{acpi, firmware, smbios, uefi};
 use console::{log, screen};
 use core::panic::PanicInfo;
-use drivers::{disk, ps2, serial, sound, usb};
-use input::{keyboard, mouse};
+use drivers::{disk, hid, i2c, ps2, serial, sound, usb};
+use input::{keyboard, mouse, touchpad};
 use memory::frames;
 use process::{program, task};
-use util::checksum;
 use util::sync::{BootCell, SpinLock};
+use util::{checksum, random};
 
 static BOOT_INFO: BootCell<Option<uefi::BootInfo>> = BootCell::new(None);
 static FRAMES: SpinLock<frames::FrameAllocator> = SpinLock::new(frames::FrameAllocator::new());
@@ -87,6 +93,7 @@ extern "sysv64" fn kernel_main() -> ! {
     unsafe {
         firmware::init(info.runtime_services);
         program::init(info.files.programs);
+        install::init(info.files);
     }
 
     let (free, total) = {
@@ -180,8 +187,11 @@ unsafe fn start_devices(
             usb::init();
             disk::init();
             unofs::init();
+            clock::init();
+            keyboard::init_layout();
             sound::init();
-            network::init();
+            network::init(info.files.wifi_firmware);
+            power::init(hardware);
         }
     }
     Ok(())
@@ -207,24 +217,40 @@ fn self_test(system: &shell::System) -> ! {
     cpu::processors::self_test(hardware);
     println!("test: processors ok");
     keyboard::self_test();
+    input::layouts::self_test();
     mouse::self_test();
+    touchpad::self_test();
     ps2::self_test();
     println!("test: input ok");
     smbios::self_test();
     firmware::self_test();
+    clock::self_test();
     println!("test: firmware ok");
     checksum::self_test();
+    random::self_test();
+    hid::self_test();
+    i2c::self_test();
     usb::self_test();
     println!("test: usb ok");
     disk::self_test();
     println!("test: disks ok");
     unofs::self_test();
+    fat::self_test();
+    files::self_test();
+    boot::entry::self_test();
+    install::self_test();
     println!("test: unoFS ok");
+    users::self_test();
+    println!("test: users ok");
     sound::self_test();
     println!("test: sound ok");
-    network::self_test();
+    power::self_test();
+    power::rest::self_test();
+    println!("test: power ok");
+    network::self_test(info.files.wifi_firmware);
     println!("test: network ok");
     program::self_test();
+    process::background::self_test();
     println!("test: programs ok");
     shell::self_test(system);
     println!("test: shell ok");

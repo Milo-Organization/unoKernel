@@ -8,7 +8,6 @@
 mod controller;
 mod description;
 mod device;
-mod hid;
 mod keys;
 pub mod network;
 pub mod storage;
@@ -230,7 +229,6 @@ pub fn self_test() {
     keys::self_test();
     description::self_test();
     device::self_test();
-    hid::self_test();
     network::self_test();
     // The virtual machine for the tests has one directly, and one behind a hub.
     // It also has a mouse and a tablet.

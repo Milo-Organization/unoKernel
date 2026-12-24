@@ -1,17 +1,22 @@
 //! What programs use to talk to other devices: connections, places that wait for
 //! connections, and ports for single messages.
+//!
+//! Channels are connections between programs on this device. They work without
+//! any network, and instead of a port, whoever waits for them has a name.
 
 use super::buffer::Buffer;
 use super::packet::{Packet, Received};
 use super::tcp::{self, Connection, Segment};
+use super::tunnel::{self, LARGEST_SEGMENT, Tunnel};
 use super::{Network, lock, wait_for_config, wait_until, why_not};
 use crate::abi::{self, Error};
 use crate::cpu::timer;
 use crate::process::task;
+use crate::util::text::Text;
 use core::net::Ipv4Addr;
 
 /// How many there can be at once, for all programs together.
-const MAX_SOCKETS: usize = 64;
+const MAX_SOCKETS: usize = 256;
 /// How many connections can wait for a program to accept them.
 const MAX_PENDING: usize = 8;
 /// The most that fits into a single message.
@@ -31,12 +36,28 @@ struct Socket {
     clippy::large_enum_variant,
     reason = "they never move except to be looked at"
 )]
-enum Kind {
+pub enum Kind {
     /// With the listener that it came in through, until a program accepts it.
     Connection(Connection, Option<u64>),
     Listener(u16),
     /// Every message in the buffer has its length, address and port before it.
     Port(u16, Buffer),
+    /// One end of a channel.
+    Channel(Channel),
+    /// Waits for programs that want a channel to whoever has this name.
+    Door(Text),
+    /// Has packets for the program that brings them to the other end. They are in the
+    /// buffer like the messages of a port.
+    Tunnel(Tunnel, Buffer),
+}
+
+pub struct Channel {
+    /// What the other end has sent.
+    received: Buffer,
+    /// The number of the other end, until that is closed.
+    other: Option<u64>,
+    /// The door that it came in through, until a program accepts it.
+    door: Option<u64>,
 }
 
 pub struct Sockets {
@@ -75,13 +96,62 @@ impl Sockets {
     }
 
     /// Finds one that belongs to a task.
-    fn find(&mut self, id: u64, owner: u64) -> Result<&mut Kind, Error> {
+    pub fn find(&mut self, id: u64, owner: u64) -> Result<&mut Kind, Error> {
         self.list
             .iter_mut()
             .flatten()
             .find(|socket| socket.id == id && socket.owner == owner)
             .map(|socket| &mut socket.kind)
             .ok_or(Error::BadArgument)
+    }
+
+    /// Finds an end of a channel, whoever it belongs to.
+    fn channel(&mut self, id: u64) -> Option<&mut Channel> {
+        let mut all = self.list.iter_mut().flatten();
+        match &mut all.find(|socket| socket.id == id)?.kind {
+            Kind::Channel(channel) => Some(channel),
+            _ => None,
+        }
+    }
+
+    /// Makes both ends of a channel. The second one is for `other`, which can
+    /// also have to accept it first.
+    fn add_channel(
+        &mut self,
+        owner: u64,
+        other: u64,
+        door: Option<u64>,
+    ) -> Result<(u64, u64), Error> {
+        let new = |door| {
+            Ok(Kind::Channel(Channel {
+                received: Buffer::new()?,
+                other: None,
+                door,
+            }))
+        };
+        let first = self.add(owner, new(None)?)?;
+        let second = new(door).and_then(|kind| self.add(other, kind));
+        let second = second.inspect_err(|_| self.remove(first))?;
+        for (one, other) in [(first, second), (second, first)] {
+            if let Some(channel) = self.channel(one) {
+                channel.other = Some(other);
+            }
+        }
+        Ok((first, second))
+    }
+
+    fn remove(&mut self, id: u64) {
+        for place in &mut self.list {
+            place.take_if(|socket| socket.id == id);
+        }
+    }
+
+    /// Sends as much through a channel as there is room for.
+    fn send_through(&mut self, id: u64, data: &[u8]) -> Result<usize, Error> {
+        let channel = self.channel(id).ok_or(Error::BadArgument)?;
+        let other = channel.other.ok_or(Error::Disconnected)?;
+        let other = self.channel(other).ok_or(Error::Disconnected)?;
+        Ok(other.received.add(data))
     }
 
     fn connection(&mut self, id: u64, owner: u64) -> Result<&mut Connection, Error> {
@@ -93,6 +163,33 @@ impl Sockets {
 
     fn kinds(&self) -> impl Iterator<Item = &Kind> {
         self.list.iter().flatten().map(|socket| &socket.kind)
+    }
+
+    /// The door with a name, and who has it.
+    fn door(&self, name: Text) -> Option<(u64, u64)> {
+        let mut all = self.list.iter().flatten();
+        all.find(|socket| matches!(socket.kind, Kind::Door(other) if other == name))
+            .map(|socket| (socket.id, socket.owner))
+    }
+
+    pub fn tunnel(&self) -> Option<Tunnel> {
+        self.kinds().find_map(|kind| match kind {
+            Kind::Tunnel(tunnel, _) => Some(*tunnel),
+            _ => None,
+        })
+    }
+
+    pub fn add_tunnel(&mut self, owner: u64, tunnel: Tunnel) -> Result<u64, Error> {
+        self.add(owner, Kind::Tunnel(tunnel, Buffer::new()?))
+    }
+
+    /// Adds a packet for the program that has the tunnel, if there is room.
+    pub fn fill_tunnel(&mut self, packet: &[u8]) {
+        for socket in self.list.iter_mut().flatten() {
+            if let Kind::Tunnel(_, buffer) = &mut socket.kind {
+                add_message(buffer, Ipv4Addr::UNSPECIFIED, 0, packet);
+            }
+        }
     }
 
     fn is_listening(&self, port: u16) -> bool {
@@ -176,7 +273,10 @@ impl Network {
             |kind: &&Kind| matches!(kind, Kind::Connection(_, Some(id)) if *id == listener);
         if self.sockets.kinds().filter(is_pending).count() < MAX_PENDING {
             let (own, other) = ((packet.to, to), (packet.from, from));
-            let connection = Connection::agree(own, other, self.random(), segment).ok()?;
+            let mut connection = Connection::agree(own, other, self.random(), segment).ok()?;
+            if self.tunnel_to(packet.from).is_some() {
+                connection.limit_packets(LARGEST_SEGMENT);
+            }
             let kind = Kind::Connection(connection, Some(listener));
             self.sockets.add(owner, kind).ok()?;
         }
@@ -205,6 +305,10 @@ impl Network {
                     if connection.is_over(now) {
                         continue;
                     }
+                    if connection.is_done() {
+                        // It only stays to answer if something comes twice.
+                        connection.release_memory();
+                    }
                 }
             }
             self.sockets.list[place] = Some(socket);
@@ -216,13 +320,8 @@ impl Network {
         for socket in sockets {
             if let Kind::Port(port, buffer) = &mut socket.kind
                 && *port == ports.1
-                && data.len() <= MAX_MESSAGE
-                && buffer.free() >= data.len() + 8
+                && add_message(buffer, packet.from, ports.0, data)
             {
-                buffer.add(&(data.len() as u16).to_le_bytes());
-                buffer.add(&packet.from.to_bits().to_le_bytes());
-                buffer.add(&ports.0.to_le_bytes());
-                buffer.add(data);
                 task::notify();
                 return;
             }
@@ -235,6 +334,17 @@ impl Network {
             return;
         };
         let id = socket.id;
+        if let Kind::Channel(channel) = &mut socket.kind {
+            // The other end can still read what was sent.
+            if let Some(other) = channel.other.take()
+                && let Some(other) = self.sockets.channel(other)
+            {
+                other.other = None;
+            }
+            self.sockets.list[place] = None;
+            task::notify();
+            return;
+        }
         if let Kind::Connection(connection, listener) = &mut socket.kind
             && listener.is_none()
             && !connection.is_over(now)
@@ -251,29 +361,69 @@ impl Network {
                     self.send_segment(connection.own.0, connection.other.0, reset);
                 }
             }
-            Some(Kind::Listener(_)) => {
+            Some(Kind::Listener(_) | Kind::Door(_)) => {
                 // Nobody can accept these any more.
                 for place in 0..MAX_SOCKETS {
                     if let Some(socket) = &self.sockets.list[place]
-                        && matches!(socket.kind, Kind::Connection(_, Some(other)) if other == id)
+                        && match &socket.kind {
+                            Kind::Connection(_, from) => *from == Some(id),
+                            Kind::Channel(channel) => channel.door == Some(id),
+                            _ => false,
+                        }
                     {
                         self.close(place);
                     }
                 }
+            }
+            Some(Kind::Tunnel(tunnel, _)) => {
+                self.sockets.leave_address(tunnel.address);
+                self.forget_names();
+                task::notify();
             }
             _ => {}
         }
     }
 
     /// Where to find us, for someone at the other address.
-    fn own_address_for(&self, other: Ipv4Addr) -> Result<Ipv4Addr, Error> {
+    pub(super) fn own_address_for(&self, other: Ipv4Addr) -> Result<Ipv4Addr, Error> {
         if other.is_loopback() {
             return Ok(other);
+        }
+        if let Some(tunnel) = self.tunnel_to(other) {
+            return Ok(tunnel.address);
         }
         self.config
             .map(|config| config.address)
             .ok_or(Error::NoNetwork)
     }
+}
+
+/// Puts a message into a buffer with its length, and who it is from. Without enough
+/// room, it is lost.
+fn add_message(buffer: &mut Buffer, from: Ipv4Addr, port: u16, data: &[u8]) -> bool {
+    if data.len() > MAX_MESSAGE || buffer.free() < data.len() + 8 {
+        return false;
+    }
+    buffer.add(&(data.len() as u16).to_le_bytes());
+    buffer.add(&from.to_bits().to_le_bytes());
+    buffer.add(&port.to_le_bytes());
+    buffer.add(data);
+    true
+}
+
+/// Takes the next one out again.
+pub fn take_message(buffer: &mut Buffer, data: &mut [u8]) -> Option<(usize, Ipv4Addr, u16)> {
+    let mut header = [0; 8];
+    if buffer.take(&mut header) == 0 {
+        return None;
+    }
+    let [a, b, c, d, e, f, g, h] = header;
+    let length = usize::from(u16::from_le_bytes([a, b]));
+    let count = length.min(data.len());
+    buffer.read_at(0, &mut data[..count]);
+    buffer.remove(length);
+    let address = Ipv4Addr::from_bits(u32::from_le_bytes([c, d, e, f]));
+    Some((count, address, u16::from_le_bytes([g, h])))
 }
 
 /// Looks at a socket until there is a result.
@@ -307,7 +457,10 @@ pub fn connect(to: Ipv4Addr, port: u16, timeout: u64) -> Result<u64, Error> {
         let mut network = lock();
         let own = network.own_address_for(to)?;
         let own_port = network.free_port(Sockets::uses_port);
-        let connection = Connection::ask((own, own_port), (to, port), network.random())?;
+        let mut connection = Connection::ask((own, own_port), (to, port), network.random())?;
+        if network.tunnel_to(to).is_some() {
+            connection.limit_packets(LARGEST_SEGMENT);
+        }
         let kind = Kind::Connection(connection, None);
         network.sockets.add(task::current_id(), kind)?
     };
@@ -337,8 +490,218 @@ pub fn listen(port: u16) -> Result<u64, Error> {
     network.sockets.add(me, Kind::Listener(port))
 }
 
-/// Returns the next connection that came in through a listener.
+/// The same for something that only programs on this device do, so there is no
+/// need to look for packets.
+fn wait_for_channel<T>(
+    until: u64,
+    mut look: impl FnMut(&mut Sockets) -> Result<Option<T>, Error>,
+) -> Result<T, Error> {
+    let mut result = Ok(None);
+    task::wait_for(Some(until), || {
+        result = look(&mut lock().sockets);
+        !matches!(result, Ok(None))
+    });
+    result?.ok_or_else(why_not)
+}
+
+/// Is this one end of a channel, or a door for those, that the program has?
+fn is_local(id: u64) -> bool {
+    let me = task::current_id();
+    let mut network = lock();
+    let kind = network.sockets.find(id, me);
+    matches!(kind, Ok(Kind::Channel(_) | Kind::Door(_)))
+}
+
+/// Makes a channel, and returns the numbers of both ends.
+pub fn make_channel() -> Result<(u64, u64), Error> {
+    let me = task::current_id();
+    lock().sockets.add_channel(me, me, None)
+}
+
+/// Lets other programs get a channel to this one with a name.
+pub fn offer(name: &str) -> Result<u64, Error> {
+    let name = channel_name(name)?;
+    let mut network = lock();
+    if network.sockets.door(name).is_some() {
+        return Err(Error::AlreadyInUse);
+    }
+    network.sockets.add(task::current_id(), Kind::Door(name))
+}
+
+/// Gets a channel to the program that offers this name. It can be used at once,
+/// even if the program has not accepted it yet.
+pub fn join(name: &str) -> Result<u64, Error> {
+    let name = channel_name(name)?;
+    let mut network = lock();
+    let sockets = &mut network.sockets;
+    let (door, owner) = sockets.door(name).ok_or(Error::NotFound)?;
+    let is_pending =
+        |kind: &&Kind| matches!(kind, Kind::Channel(channel) if channel.door == Some(door));
+    if sockets.kinds().filter(is_pending).count() >= MAX_PENDING {
+        return Err(Error::Refused);
+    }
+    let (id, _) = sockets.add_channel(task::current_id(), owner, Some(door))?;
+    drop(network);
+    task::notify();
+    Ok(id)
+}
+
+fn channel_name(name: &str) -> Result<Text, Error> {
+    let text = Text::new(name.chars());
+    // It must not have become a different name.
+    let is_same = !name.is_empty() && text.as_str() == name;
+    is_same.then_some(text).ok_or(Error::BadName)
+}
+
+/// Gives one end of a channel to another program.
+pub fn give(id: u64, owner: u64) {
+    let mut network = lock();
+    let mut all = network.sockets.list.iter_mut().flatten();
+    if let Some(socket) = all.find(|socket| socket.id == id) {
+        socket.owner = owner;
+    }
+}
+
+/// The other end of a channel, one end of which this program has.
+pub fn other_channel_end(id: u64) -> Result<u64, Error> {
+    let mut network = lock();
+    match network.sockets.find(id, task::current_id())? {
+        Kind::Channel(channel) => channel.other.ok_or(Error::Disconnected),
+        _ => Err(Error::BadArgument),
+    }
+}
+
+/// Is this one end of a channel that the program has?
+pub fn is_channel(id: u64) -> bool {
+    let mut network = lock();
+    let kind = network.sockets.find(id, task::current_id());
+    matches!(kind, Ok(Kind::Channel(_)))
+}
+
+/// Sends all of the text to a terminal, which any program can do that uses it.
+/// Without anyone at the other end, it is lost.
+pub fn write_to_terminal(id: u64, mut data: &[u8]) -> Result<(), Error> {
+    while !data.is_empty() {
+        let count = wait_for_channel(u64::MAX, |sockets| match sockets.send_through(id, data) {
+            Ok(0) => Ok(None),
+            Ok(count) => Ok(Some(count)),
+            Err(_) => Ok(Some(data.len())),
+        })?;
+        data = &data[count..];
+        task::notify();
+    }
+    Ok(())
+}
+
+/// How long a character is in UTF-8, from its first byte.
+fn character_length(first: u8) -> usize {
+    match first {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    }
+}
+
+/// Waits for a character from a terminal.
+pub fn read_from_terminal(id: u64, until: u64) -> Result<char, Error> {
+    let character = wait_for_channel(until, |sockets| {
+        let channel = sockets.channel(id).ok_or(Error::Disconnected)?;
+        let buffer = &mut channel.received;
+        let mut bytes = [0; 4];
+        if buffer.len() > 0 {
+            buffer.read_at(0, &mut bytes[..1]);
+            let length = character_length(bytes[0]);
+            if buffer.len() >= length {
+                buffer.take(&mut bytes[..length]);
+                let text = str::from_utf8(&bytes[..length]).ok();
+                let character = text.and_then(|text| text.chars().next());
+                return Ok(Some(character.unwrap_or(char::REPLACEMENT_CHARACTER)));
+            }
+        }
+        match channel.other {
+            Some(_) => Ok(None),
+            None => Err(Error::Disconnected),
+        }
+    })?;
+    task::notify();
+    Ok(character)
+}
+
+/// Would a program get something from this terminal at once?
+pub fn has_terminal_input(id: u64) -> bool {
+    let mut network = lock();
+    let channel = network.sockets.channel(id);
+    channel.is_none_or(|channel| channel.received.len() > 0 || channel.other.is_none())
+}
+
+/// Would waiting for something here end at once? That is the case for data, for
+/// new connections, and if there cannot be any more of them.
+pub fn is_ready(id: u64) -> Result<bool, Error> {
+    let me = task::current_id();
+    let mut network = lock();
+    let sockets = &mut network.sockets;
+    let has_pending = match sockets.find(id, me)? {
+        Kind::Connection(connection, _) => return Ok(connection.has_input()),
+        Kind::Port(_, buffer) | Kind::Tunnel(_, buffer) => return Ok(buffer.len() > 0),
+        Kind::Channel(channel) => {
+            return Ok(channel.received.len() > 0 || channel.other.is_none());
+        }
+        Kind::Listener(_) | Kind::Door(_) => sockets.kinds().any(|kind| match kind {
+            Kind::Connection(connection, from) => *from == Some(id) && connection.is_open(),
+            Kind::Channel(channel) => channel.door == Some(id),
+            _ => false,
+        }),
+    };
+    Ok(has_pending)
+}
+
+/// Sends all of the data through a channel at once, or fails with `TimedOut` if
+/// there is not enough room.
+pub fn send_now(id: u64, data: &[u8]) -> Result<(), Error> {
+    let me = task::current_id();
+    let mut network = lock();
+    let sockets = &mut network.sockets;
+    let Kind::Channel(channel) = sockets.find(id, me)? else {
+        return Err(Error::BadArgument);
+    };
+    let other = channel.other.ok_or(Error::Disconnected)?;
+    let other = sockets.channel(other).ok_or(Error::Disconnected)?;
+    if other.received.free() < data.len() {
+        return Err(Error::TimedOut);
+    }
+    other.received.add(data);
+    drop(network);
+    task::notify();
+    Ok(())
+}
+
+/// Returns the next connection or channel that came in through a listener or a
+/// door.
 pub fn accept(listener: u64, timeout: u64) -> Result<u64, Error> {
+    if is_local(listener) {
+        let me = task::current_id();
+        return wait_for_channel(until(timeout), |sockets| {
+            if !matches!(sockets.find(listener, me)?, Kind::Door(_)) {
+                return Err(Error::BadArgument);
+            }
+            // The first one that came has the lowest number.
+            let waiting = sockets
+                .list
+                .iter_mut()
+                .flatten()
+                .filter_map(|socket| match &mut socket.kind {
+                    Kind::Channel(channel) if channel.door == Some(listener) => {
+                        Some((socket.id, channel))
+                    }
+                    _ => None,
+                });
+            Ok(waiting.min_by_key(|(id, _)| *id).map(|(id, channel)| {
+                channel.door = None;
+                id
+            }))
+        });
+    }
     wait_for_socket(until(timeout), |sockets, me| {
         if !matches!(sockets.find(listener, me)?, Kind::Listener(_)) {
             return Err(Error::BadArgument);
@@ -366,6 +729,14 @@ pub fn accept(listener: u64, timeout: u64) -> Result<u64, Error> {
 /// Sends at least a part of the data, and returns how much. It waits while there
 /// is no room.
 pub fn send(id: u64, data: &[u8]) -> Result<usize, Error> {
+    if is_local(id) {
+        let count = wait_for_channel(u64::MAX, |sockets| {
+            let count = sockets.send_through(id, data)?;
+            Ok((count > 0 || data.is_empty()).then_some(count))
+        })?;
+        task::notify();
+        return Ok(count);
+    }
     let count = wait_for_socket(u64::MAX, |sockets, me| {
         let count = sockets.connection(id, me)?.send(data)?;
         Ok((count > 0 || data.is_empty()).then_some(count))
@@ -377,6 +748,21 @@ pub fn send(id: u64, data: &[u8]) -> Result<usize, Error> {
 /// Waits for data, and returns how much there was. Zero means that the other end
 /// has nothing more to send.
 pub fn receive(id: u64, data: &mut [u8], timeout: u64) -> Result<usize, Error> {
+    if is_local(id) {
+        let mut was_full = false;
+        let count = wait_for_channel(until(timeout), |sockets| {
+            let channel = sockets.channel(id).ok_or(Error::BadArgument)?;
+            was_full = channel.received.free() == 0;
+            let count = channel.received.take(data);
+            let is_over = count > 0 || data.is_empty() || channel.other.is_none();
+            Ok(is_over.then_some(count))
+        })?;
+        if was_full {
+            // The other end waits for room.
+            task::notify();
+        }
+        return Ok(count);
+    }
     wait_for_socket(until(timeout), |sockets, me| {
         sockets.connection(id, me)?.receive(data)
     })
@@ -404,6 +790,9 @@ pub fn open_port(port: u16) -> Result<(u64, u16), Error> {
 
 /// Sends a message. Nobody can tell whether it arrives.
 pub fn send_message(id: u64, to: (Ipv4Addr, u16), data: &[u8]) -> Result<(), Error> {
+    if data.len() <= MAX_MESSAGE && to == (Ipv4Addr::UNSPECIFIED, 0) {
+        return tunnel::bring(id, data);
+    }
     if data.len() > MAX_MESSAGE || to.1 == 0 || to.0.is_unspecified() {
         return Err(Error::BadArgument);
     }
@@ -428,20 +817,10 @@ pub fn receive_message(
     timeout: u64,
 ) -> Result<(usize, Ipv4Addr, u16), Error> {
     wait_for_socket(until(timeout), |sockets, me| {
-        let Kind::Port(_, buffer) = sockets.find(id, me)? else {
-            return Err(Error::BadArgument);
-        };
-        let mut header = [0; 8];
-        if buffer.take(&mut header) == 0 {
-            return Ok(None);
+        match sockets.find(id, me)? {
+            Kind::Port(_, buffer) | Kind::Tunnel(_, buffer) => Ok(take_message(buffer, data)),
+            _ => Err(Error::BadArgument),
         }
-        let [a, b, c, d, e, f, g, h] = header;
-        let length = usize::from(u16::from_le_bytes([a, b]));
-        let count = length.min(data.len());
-        buffer.read_at(0, &mut data[..count]);
-        buffer.remove(length);
-        let address = Ipv4Addr::from_bits(u32::from_le_bytes([c, d, e, f]));
-        Ok(Some((count, address, u16::from_le_bytes([g, h]))))
     })
 }
 

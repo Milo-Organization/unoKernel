@@ -38,3 +38,7 @@ desktop.ini
 
 # Files to attach to a release are wanted, whatever their type
 !/releases/**
+
+# These get built into the programs
+!/assets/**
+!/programs/assets/**

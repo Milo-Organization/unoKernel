@@ -3,6 +3,7 @@
 
 use crate::boot::uefi::{Guid, Status, TableHeader};
 use crate::cpu::paging;
+use crate::util::calendar;
 use crate::util::sync::BootCell;
 use crate::util::text::Text;
 use core::fmt;
@@ -44,7 +45,7 @@ const _: () = {
 const SUCCESS: Status = 0;
 
 /// The variables that the UEFI specification defines belong to this vendor.
-const GLOBAL: Guid = Guid(
+pub(super) const GLOBAL: Guid = Guid(
     0x8be4_df61,
     0x93ca,
     0x11d2,
@@ -102,22 +103,24 @@ impl fmt::Display for Time {
 }
 
 impl Time {
+    /// From seconds since the start of 1970.
+    pub fn from_seconds(seconds: u64) -> Self {
+        let (days, rest) = (seconds / 86400, seconds % 86400);
+        let (year, month, day) = calendar::date_of(days);
+        Self {
+            year: year as u16,
+            month: month as u8,
+            day: day as u8,
+            hour: (rest / 3600) as u8,
+            minute: (rest / 60 % 60) as u8,
+            second: (rest % 60) as u8,
+            ..Self::default()
+        }
+    }
+
     /// The number of seconds since the start of 1970.
     pub fn seconds(&self) -> Option<u64> {
-        let (year, month) = (u64::from(self.year), u64::from(self.month));
-        if year < 1970 || !(1..=12).contains(&month) || self.day == 0 {
-            return None;
-        }
-        // Counting years from March puts the leap day at the end of each.
-        let (year, month) = if month > 2 {
-            (year, month - 3)
-        } else {
-            (year - 1, month + 9)
-        };
-        let leap_days = year / 4 - year / 100 + year / 400;
-        let days = year * 365 + leap_days + (month * 153 + 2) / 5 + u64::from(self.day) - 1;
-        // The first of January 1970, counted in the same way.
-        let days = days.checked_sub(719_468)?;
+        let days = calendar::day_number(self.year.into(), self.month.into(), self.day.into())?;
         let (hour, minute) = (u64::from(self.hour), u64::from(self.minute));
         Some(((days * 24 + hour) * 60 + minute) * 60 + u64::from(self.second))
     }
@@ -131,10 +134,10 @@ pub fn time() -> Option<Time> {
 }
 
 /// The name of a variable, in the characters that UEFI uses.
-struct Name([u16; 24]);
+pub(super) struct Name([u16; 24]);
 
 impl Name {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         let mut units = [0; 24];
         // The last one stays zero, to mark the end.
         for (unit, character) in units[..23].iter_mut().zip(name.encode_utf16()) {
@@ -144,7 +147,7 @@ impl Name {
     }
 
     /// Boot entries are called `Boot` and four hexadecimal digits.
-    fn of_entry(number: u16) -> Self {
+    pub fn of_entry(number: u16) -> Self {
         let mut name = Self::new("Boot");
         for i in 0..4 {
             let digit = u32::from(number >> (12 - 4 * i) & 0xF);
@@ -156,7 +159,11 @@ impl Name {
 }
 
 /// Reads a variable, and returns the part of the buffer that it fills.
-fn get_variable<'a>(name: &Name, vendor: &Guid, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
+pub(super) fn get_variable<'a>(
+    name: &Name,
+    vendor: &Guid,
+    buffer: &'a mut [u8],
+) -> Option<&'a [u8]> {
     let mut size = buffer.len();
     // SAFETY: all pointers are valid, and `size` is the size of the buffer.
     let status = call(|s| unsafe {
@@ -175,8 +182,20 @@ fn get_variable<'a>(name: &Name, vendor: &Guid, buffer: &'a mut [u8]) -> Option<
     }
 }
 
+/// Is there a variable with this name, whatever its size is?
+pub(super) fn exists(name: &Name, vendor: &Guid) -> bool {
+    const NOT_FOUND: Status = 1 << 63 | 14;
+    let mut size = 0;
+    // SAFETY: with a size of zero, the firmware writes nothing to the buffer.
+    let status = call(|s| unsafe {
+        let nothing = ptr::NonNull::dangling().as_ptr();
+        (s.get_variable)(name.0.as_ptr(), vendor, ptr::null_mut(), &mut size, nothing)
+    });
+    status != Some(NOT_FOUND)
+}
+
 /// Stores a variable, or removes it if there is no data.
-fn set_variable(name: &Name, vendor: &Guid, data: &[u8]) -> Result<(), &'static str> {
+pub(super) fn set_variable(name: &Name, vendor: &Guid, data: &[u8]) -> Result<(), &'static str> {
     // SAFETY: all pointers are valid, and the size is right.
     let status = call(|s| unsafe {
         (s.set_variable)(name.0.as_ptr(), vendor, KEPT, data.len(), data.as_ptr())
@@ -258,6 +277,11 @@ fn parse_entry(data: &[u8]) -> Option<Entry> {
         path = path.get(length..).unwrap_or(&[]);
     }
     Some(Entry { name, is_installed })
+}
+
+/// Would this start a program with this name?
+pub(super) fn is_program(entry: &[u8], name: &str) -> bool {
+    parse_entry(entry).is_some_and(|entry| entry.is_installed && entry.name.as_str() == name)
 }
 
 /// Finds the first boot entry that is not this kernel and that fits.

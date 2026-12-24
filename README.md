@@ -16,14 +16,18 @@ Early days, but unoKernel boots to a command prompt and runs programs. So far it
 - keep track of free physical memory and hand it out in 4 KiB frames
 - run on its own page tables, which stop code from being changed, data from being executed, and stacks from overflowing unnoticed
 - keep time with a timer interrupt, 100 times per second
-- take input from USB and PS/2 keyboards (US layout) and mice. USB ones also work behind hubs, and can be plugged in later
+- take input from USB and PS/2 keyboards and mice. USB ones also work behind hubs, and can be plugged in later
 - run programs that are separate from the kernel, each with its own memory, so that one that crashes does not take anything else with it
 - use all cores of the processor, so that programs really run at the same time
 - use all memory of the device, and give programs as much as is free
 - keep files in nested folders on SATA, NVMe and USB drives, in its own file system, unoFS
+- open USB sticks and SD cards from other systems, with FAT or exFAT
+- keep the files of several people apart, with passwords, and only let programs do what they are allowed to
+- install itself on a built-in disk, next to other systems
 - play sound from several programs at once
 - find its address in a network, look up names, and ping other devices
 - let programs open connections (TCP), wait for some, and send messages (UDP)
+- join a Tailscale network, to reach your other devices wherever they are
 - run commands at a prompt, including turning the device off and restarting it
 - start programs by itself
 
@@ -74,7 +78,11 @@ Type these after `uno:`. Capital letters do not matter in the name of a command.
 | `copy {file} {to}` | Copy a file |
 | `move {path} {to}` | Move or rename a file or folder |
 | `remove {path}` | Delete a file or an empty folder |
-| `format` | Delete all files on the unoKernel partition. It asks first |
+| `sudo {command}` | Run a command as root, who may do everything. See [Users](#users-and-sudo) |
+| `users` | List the users. `sudo users add {name}`, `remove` and `password` change them |
+| `signin`, `signout` | Let someone else sign in |
+| `name {name}` | Show what the device is called, or change it with `sudo` |
+| `format` | Delete all files on the unoKernel partition, with `sudo`. It asks first |
 | `beep {frequency}` | Play a tone |
 | `volume {0-100}` | Show or change how loud sound is |
 | `network` | Show network cards and addresses |
@@ -83,7 +91,7 @@ Type these after `uno:`. Capital letters do not matter in the name of a command.
 | `autostart` | Show what runs when the kernel starts |
 | `memory` | Show how much memory is in use |
 | `uptime` | Show how long the kernel has been running |
-| `time` | Show the date and time of the device's clock |
+| `time` | Show the date and time |
 | `echo {text}` | Repeat the text |
 | `clear` | Clear the screen |
 | `crash` | Crash the kernel, to see what that looks like |
@@ -110,10 +118,14 @@ run miloOS
 
 There are two places for the file:
 
-- at the top in unoFS. At the prompt, `write /autostart.txt run miloOS` makes one, and `append` adds more lines.
+- at the top in unoFS. At the prompt, `sudo write /autostart.txt run miloOS` makes one, and `sudo append` adds more lines.
 - next to the `EFI` folder on the disk that the kernel starts from. This one only counts if there is none in unoFS.
 
 To skip it, press a key in the first second after the logo.
+
+If there is one user without a password, the commands run for that user. Otherwise they run for nobody, and cannot do much: a desktop can still start and let someone sign in. The line `signin` waits for that at the prompt.
+
+Programs with root can also stay in the background from the start, whoever signs in, with `uno::system::keep_running`. They are in `/background.txt`, which only root can change.
 
 ## The logo
 
@@ -129,10 +141,11 @@ Programs are files in the `programs` folder of the disk that the kernel starts f
 | --- | --- |
 | `hello {name}` | Say hello |
 | `count {number}` | Count to a number. Start a few to see them take turns |
-| `note {text}` | Keep notes in `/notes.txt`, or show them |
+| `note {text}` | Keep notes in `notes.txt` in your folder, or show them |
 | `tune` | Play a short tune |
-| `fetch {address} {file}` | Get a page or file from the web, and show it or put it in a file. Only HTTP, not HTTPS |
+| `fetch {address} {file}` | Get a page or file from the web, and show it or put it in a file. Secure with `https://` before it |
 | `serve {port}` | Let other devices see the files in the current folder with a web browser |
+| `python {file}` | Run a program written in Python, or let you type one. See [Python](#python) |
 
 To write your own in Rust, make a new project with this in `Cargo.toml`:
 
@@ -159,7 +172,37 @@ fn main(argument: &str) {
 
 Build it with `cargo build --target x86_64-unknown-none`. To try it, put the file from `target/x86_64-unknown-none/debug` into `target/boot/debug/run/esp/programs` of the kernel and start `tools\run.ps1`.
 
-The library in [`programs/src/lib.rs`](programs/src/lib.rs) can also read keys and the mouse, wait, tell the time, start and stop other programs, use files and folders, play sound, and talk to other devices. With `uno::Heap`, programs can use `alloc`, and so `Vec` and `String`. For other languages, [`src/abi.rs`](src/abi.rs) describes the system calls behind it. They can still change between versions.
+The library in [`programs/src/lib.rs`](programs/src/lib.rs) can also read keys and the mouse, wait, tell the time, start and stop other programs, use files and folders, play sound, ask for root, and talk to other devices. Programs with windows get smooth text, icons, soft shapes, colors that go together, springs for movement, and buttons, lists and other widgets, all without a heap. The desktop tells them which colors to use. With `uno::Heap`, programs can use `alloc`, and so `Vec` and `String`. For other languages, [`src/abi.rs`](src/abi.rs) describes the system calls behind it. They can still change between versions.
+
+### Python
+
+`run python` lets you type Python and see what it does, `run python file.py` runs a file, `-c "code"` runs what comes after it, and `-m module` runs a module. Files can import others from the same folder. Ctrl+C raises `KeyboardInterrupt`, so it stops a loop and not the prompt.
+
+This is not the usual Python but a new one, written for this kernel after the language of Python 3.15. It has its own parser, compiler and machine, and about 70 of the common modules, such as `math`, `random`, `re`, `json`, `csv`, `datetime`, `decimal`, `pathlib`, `collections`, `itertools`, `dataclasses`, `typing`, `argparse`, `logging`, `unittest`, `socket` and `urllib.request`, which also knows `https://`. These are different or missing:
+
+- No `async`, `except*`, t-strings or `__del__`, and no `pip` or modules that need C.
+- No `subprocess`, `asyncio`, `sqlite3` or `tkinter`.
+- A `Thread` runs from start to end as soon as it starts, not at the same time as others.
+- `zlib` and `gzip` can unpack everything, but do not make data smaller.
+
+### Tailscale
+
+`run tailscale up` connects the device to your [Tailscale](https://tailscale.com/) network. The first time, it shows a link and a code for phones. Open one of them on any device and sign in there. After that, the other devices have names here, so `ping laptop` works, and so do links like `http://laptop:8000`. They can reach this one the same way, as far as the rules of the network allow it.
+
+| Command | What it does |
+| --- | --- |
+| `tailscale` | Show the devices, and how each one is reached |
+| `tailscale up` | Turn it on. It stays on, also after a restart |
+| `tailscale down` | Turn it off |
+| `tailscale sign-out` | Leave the network |
+| `tailscale server {link}` | Use another control server, such as your own |
+| `tailscale remove` | Stop the part that runs in the background |
+
+This is not Tailscale's own program but a new, smaller one for the same network, and it does not come from Tailscale. Packets go directly between two devices if there is a way, and otherwise through Tailscale's relays. Both are encrypted, so relays cannot read them. The keys are in `/tailscale.txt`, which only root can read.
+
+These parts are missing: IPv6, using another device as the way to the internet or to its local network, sending files with Taildrop, Tailscale SSH, name servers that the network sets for other names, and signatures for new devices (tailnet lock). So far it has only talked to a simulated network, and to Tailscale's server up to the link for signing in. No expert has looked at its encryption yet.
+
+A part of it runs in the background with root. Other programs can ask it things with `uno::tailscale`, and programs of your own can carry the packets of such a network with `uno::network::Tunnel`.
 
 ## Storage
 
@@ -167,11 +210,66 @@ Files are in unoFS, the file system of unoKernel. It keeps checksums of everythi
 
 - Folders can be nested 16 deep. A name can have up to 96 bytes, and capital letters do not matter in it.
 - It uses at most 2 TiB of a partition.
-- All programs can use all files.
+- Every file belongs to someone, see [Users](#users-and-sudo).
 
-The kernel only ever writes to a partition that is marked as its own, so other data on a disk is safe. That is a partition with the type `756E6F4B-6572-4E65-AC2D-73746F726167` on a disk with a GUID partition table. The kernel does not make one by itself. If there are several, it uses the first one, and disks inside of the device come before USB drives.
+The kernel only ever writes to a partition that is marked as its own, so other data on a disk is safe. The two exceptions are the files on USB sticks and SD cards, and installing, see below. Its own partition is a partition with the type `756E6F4B-6572-4E65-AC2D-73746F726167` on a disk with a GUID partition table. Only the installer makes one. If there are several, it uses the first one, and disks inside of the device come before USB drives.
 
-It only sets up unoFS by itself if the partition is empty. If there is something else, such as data that programs stored with unoKernel 0.3.0, it stays there until you type `format yes`.
+It only sets up unoFS by itself if the partition is empty. If there is something else, such as data that programs stored with unoKernel 0.3.0, it stays there until you type `sudo format yes`.
+
+### USB sticks and SD cards
+
+Each stick or card with FAT12, FAT16, FAT32 or exFAT is a folder in `/drives`, with the name that it has in other systems, such as `/drives/HOLIDAY`. The folder `/drives` is only there while something is plugged in.
+
+- FAT can be read and written. exFAT, which most cards with more than 32 GB have, can only be read.
+- Everything is on the stick when a command or program says that it is done, so there is no need to eject it first. If someone pulls it out before that, files that were there stay whole, except one that was being written to in the middle or that was being moved, which can be in both places.
+- Partitions that a device starts from can only be read.
+- Partitions of other systems on built-in disks do not show up, and the kernel does not change them.
+
+### Installing it on a disk
+
+The program `setup` puts the kernel on an NVMe or SATA disk inside of the device, so that it starts without a USB stick. It takes the programs along that the kernel started with, `autostart.txt`, the logo and the Wi-Fi firmware, but not your files and settings.
+
+- It only uses space that belongs to no partition, at least 1 GiB, or a disk with nothing on it. It never changes, moves or deletes a partition of another system. If there is no such space, it stops.
+- To make space next to Windows, shrink the partition of Windows first, in its own Disk Management.
+- The disk needs a GUID partition table, which every PC has that came with Windows 10 or 11. With an older or a damaged table, it stops.
+- It makes a partition of 300 MiB to start from and one for files, and adds itself to the boot menu of the firmware. You choose if it starts by itself.
+- If it is on the disk already, it replaces only the partition to start from. The files stay.
+
+Have a copy of everything that matters to you before you install it. So far, this has only been tried on virtual disks. The kernel does not start with Secure Boot on, and Windows can ask for its BitLocker recovery key after you turn that off, so have the key at hand.
+
+## Users and sudo
+
+A new device is called `miloOS` and has one user, `User`, without a password. Everyone has a folder in `/users` that no other user can look into. Files from a version without users move into the folder of the first one.
+
+Every program works for the user who started it:
+
+- It can change what belongs to that user, and what is on USB sticks and SD cards.
+- It can read what others have not made private, such as the programs in `/programs`, but not change it.
+- It cannot stop programs of others, change users, format or install anything.
+
+`root` may do everything, but nobody signs in as root. Programs and commands ask for it instead:
+
+- `sudo {command}` runs one command as root.
+- A program that needs root calls `uno::users::sudo`, and says what for. The person in front of the device gets a question, which shows where the program really comes from, and only a yes gives it root until it ends. After three times no, the program does not get to ask again, and neither does what it starts.
+
+With `sudo users password root`, a yes takes that password. After four wrong passwords in a row, the kernel waits before it takes the next one, and longer each time.
+
+The question comes from the desktop or from the prompt of the kernel, never from the program that asks. The one that may do this is the guard: a program that came with the system, was started by the kernel's prompt, and has the screen. It also lets people sign in. When it ends, whoever has a password has to sign in again.
+
+**This does not protect a disk that someone takes out.** The files on it are not encrypted, so anyone who takes it out, or starts another system on the device, can read them. Passwords are not in the files, only what is left of them after PBKDF2 with a random salt.
+
+The pages "Accounts", "Programs" and "Device" in the settings program do most of this without commands.
+
+### Limits for single programs
+
+Someone can take four things from a program: the network, sound, files (everything in `/users` and `/drives`), and asking for root. The page "Programs" has switches for that, and in a terminal it is `sudo limit {program} {what}`, or `allow` to give it back. `limit` lists them.
+
+- It counts when the program starts the next time, for all users, and also for what the program starts.
+- A limit belongs to the name of a program that came with the system, or to the path of any other. A copy in another place does not have it, so programs that should stay limited are best in `/programs`, where only root can move them.
+- A program that gets root may do everything, no matter what its limits are.
+- The desktop has no limits, because all others come from it.
+
+In a terminal, `rights {path}` shows whose a file is. With `private`, `read` or `shared` behind it, others can do nothing with it, read it, or change it.
 
 ## Drivers
 
@@ -181,9 +279,16 @@ Each of these is for a standard that devices from many makers follow, so it is n
 | --- | --- | --- |
 | Drives | NVMe, SATA (AHCI), SD cards (SDHCI), USB drives | RAID |
 | USB | xHCI controllers, which most PCs since about 2015 have, and hubs | Older controllers |
-| Keyboards and mice | USB and PS/2 | Touchpads that use I2C |
+| Keyboards and mice | USB and PS/2, with 15 keyboard layouts | Layouts with other alphabets, or with letters that western Europe does not use |
+| Touchpads | Precision touchpads on I2C in laptops with AMD processors, and any that look like a PS/2 mouse. Only tested with a simulated one | The same on I2C in laptops with Intel processors |
 | Sound | Intel HD Audio, which most PCs have | USB and Bluetooth sound, microphones |
 | Networks | USB adapters that follow the CDC Ethernet standard | |
+
+Keyboards do not say what is printed on them. The page "Keyboard" in the settings program has 15 layouts, for American, British, Danish, French, German, Italian, Norwegian, Portuguese, Spanish, Swedish and other keyboards. The kernel remembers the choice in `/keyboard.txt` on its partition. The prompt of the kernel itself only takes ASCII characters, but windows show the others too.
+
+While someone types, and for half a second after that, a short touch of the touchpad is not a click.
+
+Devices do not say which time zone their clock is in. The page "Clock" in the settings program changes how far it is off, and the kernel remembers that in `/clock.txt` on its partition.
 
 There is no such standard for network cards that are built in, so each family needs a driver. "Tested" means in QEMU, which can only imitate some of them:
 
@@ -196,9 +301,17 @@ There is no such standard for network cards that are built in, so each family ne
 | Realtek RTL8168 and its relatives, in most PCs without an Intel card | 1 Gbit/s | No |
 | Realtek RTL8125 | 2.5 Gbit/s | No |
 
-**Wi-Fi does not work yet.** The part that is the same for all cards is there: finding and joining networks, WPA2 passwords and encryption. The self tests check it with a simulated access point. What is missing is a driver for a real card.
+**Wi-Fi has never run on a real card.** There is a driver for the Intel AX200, but so far only a simulated card has tested it. It needs Intel's firmware, which is not part of unoKernel: put `iwlwifi-cc-a0-77.ucode` from the linux-firmware collection into the folder `firmware` on the boot disk. The command `wifi` lists networks, `wifi join {network}` joins one, and `wifi leave`, `wifi forget {network}` and `wifi restart` do what they say. Networks with a WPA2 password and open ones work, but not hidden ones or those that only have WPA3. The kernel remembers networks in `/wifi.txt` on its partition, which only root can read.
 
-The kernel gets its address from the router (DHCP), and picks one by itself if there is none. It remembers names that it looked up for as long as the name server allows. It only knows IPv4. There is no encryption for connections (TLS), so programs cannot open `https` addresses.
+The kernel gets its address from the router (DHCP), and picks one by itself if there is none. It remembers names that it looked up for as long as the name server allows. It only knows IPv4.
+
+Programs can make a connection secure with `uno::tls`, which is TLS 1.3. The server has to prove its name with a certificate, and `programs/assets/roots.bin` has everyone who may vouch for it. Servers that only know TLS 1.2 or older do not work, and nothing tells the kernel when someone takes a certificate back early. The clock of the device has to be right. To update the list, get `cacert.pem` from [curl](https://curl.se/docs/caextract.html) and run `python tools/make-roots.py cacert.pem`. This encryption is new, and no expert has looked at it yet.
+
+### Resting
+
+When the lid closes, or a program asks for it, the screen gets black, all programs stop where they are, and the timers slow down. Opening the lid, a key, a button of the mouse or the power button goes on at once. While the lid is closed, only the power button does. If the battery falls to 4% in the meantime, the kernel turns the device off, and what is not in a file is lost.
+
+This is not the sleep that ACPI calls S3. The memory, the processors and the light of the screen stay on, unless the firmware turns the light off with the lid. So it uses more of the battery than sleeping does in other systems, and for a night it is better to turn the device off.
 
 ## Limits
 
@@ -226,8 +339,13 @@ Programs run on all threads at the same time. The kernel itself runs on one at a
 | `src/console/` | The logo and text on the screen, `print!` and `println!` |
 | `src/input/` | Turns what all keyboards and mice send into keys and movements |
 | `src/unofs/` | The file system |
+| `src/users/` | Users, passwords, sudo, and who may ask for them |
+| `src/fat/` | FAT and exFAT, for USB sticks and SD cards |
+| `src/files.rs` | Decides which of the two a path leads to |
+| `src/install/` | Puts the kernel on a built-in disk |
 | `src/network/` | Addresses, names, ping and connections |
 | `src/network/wifi/` | The part of Wi-Fi that does not depend on the card |
+| `src/drivers/network/ax200/` | The driver for the Intel AX200 Wi-Fi card |
 | `src/drivers/` | PCI, PS/2 and the serial port |
 | `src/drivers/disk/` | Disks and partitions, on NVMe, SATA and USB |
 | `src/drivers/usb/` | USB controllers, hubs, keyboards, mice, drives and network adapters |
@@ -236,6 +354,8 @@ Programs run on all threads at the same time. The kernel itself runs on one at a
 | `src/util/` | Locks, checksums, encryption, short texts and PNG pictures |
 | `assets/` | The logo, and pictures for the self tests |
 | `programs/` | The library for programs, and the programs themselves |
+| `programs/src/bin/python/` | Python, with the modules that are written in Python in `library/` |
+| `programs/src/bin/tailscale/` | The client for Tailscale networks |
 | `tools/run.ps1`, `tools/disk.ps1` | Build the kernel and boot it in QEMU |
 
 ## Making a release

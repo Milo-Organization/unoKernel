@@ -5,10 +5,21 @@ pub const SIZE: usize = 8;
 /// Printable ASCII from the space on, then the box shown for anything else.
 const COUNT: usize = 96;
 
+/// The codes of characters that fill their place, or half of it.
+pub const UPPER_HALF: u8 = 0x80;
+pub const LOWER_HALF: u8 = 0x81;
+pub const FULL: u8 = 0x82;
+
 static GLYPHS: [[u8; SIZE]; COUNT] = parse();
 
 /// Returns one byte per row, with the leftmost pixel in the highest bit.
 pub fn glyph(character: u8) -> &'static [u8; SIZE] {
+    match character {
+        UPPER_HALF => return &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0],
+        LOWER_HALF => return &[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF],
+        FULL => return &[0xFF; SIZE],
+        _ => {}
+    }
     let index = usize::from(character.wrapping_sub(b' '));
     GLYPHS.get(index).unwrap_or(&GLYPHS[COUNT - 1])
 }

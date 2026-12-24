@@ -4,6 +4,7 @@ mod font;
 mod logo;
 mod splash;
 
+use crate::drivers::pci::SharedMemory;
 use logo::Logo;
 use splash::Splash;
 
@@ -193,6 +194,8 @@ pub struct Console {
     logo: Option<(&'static Logo, usize)>,
     /// While this covers the screen, text is only remembered.
     splash: Option<Splash>,
+    /// A program draws on the screen, which has the same effect.
+    is_covered: bool,
 }
 
 impl Console {
@@ -214,7 +217,87 @@ impl Console {
             cells: [[b' '; MAX_COLUMNS]; MAX_ROWS],
             logo: None,
             splash: None,
+            is_covered: false,
         }
+    }
+
+    /// Is there something else on the screen than text?
+    fn is_hidden(&self) -> bool {
+        self.splash.is_some() || self.is_covered
+    }
+
+    /// Lets a program draw on the screen, until `uncover`.
+    pub fn cover(&mut self) {
+        self.end_splash();
+        if !self.is_covered {
+            self.hide_pointer();
+            self.is_covered = true;
+        }
+    }
+
+    pub fn uncover(&mut self) {
+        if mem::take(&mut self.is_covered) {
+            self.repaint();
+        }
+    }
+
+    /// Draws a part of a row. The pixels have red in bits 16 to 23, then green,
+    /// and then blue. What is off the screen gets left out.
+    pub fn draw_row(&self, x: usize, y: usize, pixels: &[u32]) {
+        let screen = self.canvas.framebuffer;
+        let width = screen.width.min(screen.stride);
+        if x >= width || y >= screen.height {
+            return;
+        }
+        let pixels = &pixels[..pixels.len().min(width - x)];
+        // SAFETY: all of these pixels are on the screen, and `new` was promised
+        // that it is mapped and ours.
+        unsafe {
+            let to = screen.base.add(y * screen.stride + x);
+            match screen.format {
+                // This is what the pixels look like already.
+                PixelFormat::Bgr => {
+                    core::ptr::copy_nonoverlapping(pixels.as_ptr(), to, pixels.len());
+                }
+                PixelFormat::Rgb => {
+                    for (i, pixel) in pixels.iter().enumerate() {
+                        to.add(i).write_volatile(pixel.swap_bytes() >> 8);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The size of the screen memory.
+    pub fn bytes(&self) -> usize {
+        self.canvas.framebuffer.bytes()
+    }
+
+    /// Makes everything black, and keeps what is there. `saved` needs as many
+    /// bytes as the screen.
+    pub fn darken(&self, saved: &SharedMemory) {
+        let screen = self.canvas.framebuffer;
+        for place in 0..screen.bytes() / size_of::<u32>() {
+            // SAFETY: this is on the screen, and `new` was promised that it is
+            // mapped and ours.
+            unsafe {
+                let pixel = screen.base.add(place);
+                saved.write(place * size_of::<u32>(), pixel.read_volatile());
+                pixel.write_volatile(0);
+            }
+        }
+        crate::cpu::flush_writes();
+    }
+
+    /// Shows what `darken` has kept.
+    pub fn brighten(&self, saved: &SharedMemory) {
+        let screen = self.canvas.framebuffer;
+        for place in 0..screen.bytes() / size_of::<u32>() {
+            let pixel: u32 = saved.read(place * size_of::<u32>());
+            // SAFETY: as above.
+            unsafe { screen.base.add(place).write_volatile(pixel) };
+        }
+        crate::cpu::flush_writes();
     }
 
     /// Covers the screen with a picture and a loading bar, until `end_splash`.
@@ -242,9 +325,12 @@ impl Console {
 
     /// Shows all text that came in the meantime.
     pub fn end_splash(&mut self) {
-        if self.splash.take().is_none() {
-            return;
+        if self.splash.take().is_some() {
+            self.repaint();
         }
+    }
+
+    fn repaint(&mut self) {
         self.canvas.clear();
         if let Some((logo, gone)) = self.logo {
             logo.draw(&self.canvas, gone);
@@ -260,7 +346,7 @@ impl Console {
 
     /// Shows where the mouse is, until the next text appears.
     pub fn show_pointer(&mut self, x: usize, y: usize) {
-        if self.splash.is_some() {
+        if self.is_hidden() {
             return;
         }
         self.hide_pointer();
@@ -328,14 +414,16 @@ impl Console {
 
     fn set_cell(&mut self, column: usize, row: usize, character: u8) {
         let old = mem::replace(&mut self.cells[row][column], character);
-        if old != character && self.splash.is_none() {
+        if old != character && !self.is_hidden() {
             self.canvas.replace(column, row, old, character);
         }
     }
 
     /// Removes everything and starts at the top again.
     pub fn clear(&mut self) {
-        self.canvas.clear();
+        if !self.is_covered {
+            self.canvas.clear();
+        }
         self.cells = [[b' '; MAX_COLUMNS]; MAX_ROWS];
         (self.column, self.row) = (0, 0);
         (self.cursor, self.pointer) = (None, None);
@@ -348,7 +436,7 @@ impl Console {
         if visible == self.cursor.is_some()
             || self.canvas.columns == 0
             || self.canvas.rows == 0
-            || self.splash.is_some()
+            || self.is_hidden()
         {
             return;
         }
@@ -410,7 +498,7 @@ impl Console {
     fn scroll(&mut self) {
         if let Some((logo, gone)) = self.logo {
             let gone = gone + 1;
-            if self.splash.is_none() {
+            if !self.is_hidden() {
                 logo.draw(&self.canvas, gone);
             }
             self.logo = (gone < logo::ROWS).then_some((logo, gone));
@@ -431,7 +519,13 @@ impl Console {
 /// Anything that is not ASCII becomes a code the font does not have, which
 /// shows as a box.
 fn font_code(character: char) -> u8 {
-    u8::try_from(character).unwrap_or(u8::MAX)
+    match character {
+        '▀' => font::UPPER_HALF,
+        '▄' => font::LOWER_HALF,
+        '█' => font::FULL,
+        '\u{80}'.. => u8::MAX,
+        _ => character as u8,
+    }
 }
 
 impl fmt::Write for Console {

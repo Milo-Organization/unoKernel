@@ -30,6 +30,7 @@ pub fn update(disks: &mut Disks) -> bool {
                 // has its own.
                 unsafe { disk.page.free() };
             }
+            super::parts::CHANGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             has_changed = true;
         }
     }

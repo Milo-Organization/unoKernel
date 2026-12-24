@@ -6,22 +6,31 @@ mod layout;
 mod path;
 mod volume;
 
-use crate::abi::{BLOCK_SIZE, Error};
+use crate::abi::{BLOCK_SIZE, Error, rights};
 use crate::println;
 use crate::process::task;
+use crate::users::User;
 use crate::util::sync::{SpinGuard, SpinLock};
-pub use layout::Entry;
-pub use path::Path;
-use volume::Volume;
-pub use volume::{Source, State};
+pub use layout::{Entry, Kind as EntryKind};
+pub use path::{Path, is_same_name, is_valid_name};
+pub use volume::{Source, State, Volume};
 
 static VOLUME: SpinLock<Volume> = SpinLock::new(Volume::NONE);
 
+/// The kernel itself may do everything.
+fn lock() -> SpinGuard<'static, Volume> {
+    of(User::ROOT)
+}
+
+/// All files, as this user may use them. They are locked for everyone else until
+/// this gets dropped.
+///
 /// The disk is slow, and other tasks can run while someone has this lock, so
 /// just waiting for it would be forever.
-fn lock() -> SpinGuard<'static, Volume> {
+pub fn of(user: User) -> SpinGuard<'static, Volume> {
     loop {
         if let Some(mut volume) = VOLUME.try_lock() {
+            volume.user = user;
             volume.update();
             return volume;
         }
@@ -93,6 +102,20 @@ pub fn move_to(from: &Path, to: &Path) -> Result<(), Error> {
     lock().move_to(from, to)
 }
 
+/// Changes whose something is, unless that stays the same, and what others may do
+/// with it.
+pub fn set_rights(path: &Path, owner: Option<User>, rights: u8) -> Result<(), Error> {
+    lock().set_rights(path, owner, rights)
+}
+
+/// Like `replace`, but nobody except root can ever read the file.
+pub fn replace_secret(path: &Path, data: &[u8]) -> Result<(), Error> {
+    let mut volume = lock();
+    volume.write(path, None, 0, &mut from_slice(&[]))?;
+    volume.set_rights(path, Some(User::ROOT), rights::PRIVATE)?;
+    volume.replace(path, data.len() as u64, &mut from_slice(data))
+}
+
 /// How much fits onto the partition, and how much of that is free, in bytes.
 pub fn space() -> Result<(u64, u64), Error> {
     let (total, free) = lock().space()?;
@@ -133,6 +156,7 @@ pub fn self_test() {
     test_folders();
     test_big_files();
     test_moving();
+    test_rights();
     test_full_disk();
     assert_eq!(space(), empty, "blocks were lost");
     test_power_failures();
@@ -324,6 +348,95 @@ fn test_moving() {
     }
     assert_eq!(remove(&at("/to/new")), Ok(()));
     assert_eq!(remove(&at("/to")), Ok(()));
+}
+
+/// Three users and the files of one of them.
+fn test_rights() {
+    let [me, other] = [User(1), User(2)];
+    let make = |user: User, path| of(user).make_folder(&at(path));
+    let put = |user: User, path, data: &[u8]| {
+        of(user).replace(&at(path), data.len() as u64, &mut from_slice(data))
+    };
+    let get = |user: User, path| {
+        let count = of(user).read(&at(path), 0, &mut [0; 8]);
+        count.map(|count| assert_eq!(count, 3))
+    };
+    let refused = Err(Error::NotAllowed);
+    let owner = |path| describe(&at(path)).map(|entry| (entry.owner, entry.rights));
+
+    // The top folder belongs to root, and everyone can look at it.
+    assert_eq!(make(me, "/home"), refused);
+    assert_eq!(make_folder(&at("/home")), Ok(()));
+    assert_eq!(set_rights(&at("/home"), Some(me), rights::PRIVATE), Ok(()));
+    assert_eq!(put(me, "/home/a", b"one"), Ok(()));
+    assert_eq!(owner("/home/a"), Ok((me, rights::READ)));
+    // What root makes there is for the owner of the folder.
+    assert_eq!(put(User::ROOT, "/home/b", b"two"), Ok(()));
+    assert_eq!(owner("/home/b"), Ok((me, rights::READ)));
+    assert_eq!(get(me, "/home/a"), Ok(()));
+
+    // Nobody else gets in, however they try.
+    for user in [other, User::NOBODY] {
+        assert_eq!(get(user, "/home/a"), refused);
+        assert_eq!(get(user, "/home/nothing"), refused);
+        assert_eq!(put(user, "/home/a", b""), refused);
+        assert_eq!(put(user, "/home/c", b""), refused);
+        assert_eq!(make(user, "/home/c"), refused);
+        assert_eq!(
+            of(user).list(&at("/home"), 0).err(),
+            Some(Error::NotAllowed)
+        );
+        assert_eq!(
+            of(user).describe(&at("/home/a")).err(),
+            Some(Error::NotAllowed)
+        );
+        assert_eq!(of(user).remove(&at("/home/a")), refused);
+        assert_eq!(of(user).move_to(&at("/home/a"), &at("/x")), refused);
+        assert_eq!(of(user).move_to(&at("/home"), &at("/x")), refused);
+        let taken = of(user).set_rights(&at("/home"), None, rights::SHARED);
+        assert_eq!(taken, refused);
+        let taken = of(user).set_rights(&at("/home"), Some(user), 0);
+        assert_eq!(taken, refused);
+    }
+    // Not even the owner can move the folder out of the one of root, or give
+    // things to others.
+    assert_eq!(of(me).move_to(&at("/home"), &at("/x")), refused);
+    let given = of(me).set_rights(&at("/home/a"), Some(other), 0);
+    assert_eq!(given, refused);
+
+    // Others can read this one, and work in the shared one.
+    assert_eq!(of(me).set_rights(&at("/home"), None, rights::READ), Ok(()));
+    assert_eq!(get(other, "/home/a"), Ok(()));
+    assert_eq!(put(other, "/home/a", b""), refused);
+    assert_eq!(make(me, "/home/all"), Ok(()));
+    assert_eq!(
+        of(me).set_rights(&at("/home/all"), None, rights::SHARED),
+        Ok(())
+    );
+    assert_eq!(put(User::NOBODY, "/home/all/n", b""), refused);
+    assert_eq!(put(other, "/home/all/x", b"new"), Ok(()));
+    assert_eq!(owner("/home/all/x"), Ok((other, rights::SHARED)));
+    assert_eq!(put(me, "/home/all/x", b"newer"), Ok(()));
+    assert_eq!(
+        of(other).move_to(&at("/home/a"), &at("/home/all/a")),
+        refused
+    );
+    // A folder that belongs to root stays, even in one of mine.
+    assert_eq!(set_rights(&at("/home/b"), Some(User::ROOT), 0), Ok(()));
+    assert_eq!(of(me).remove(&at("/home/b")), refused);
+    for path in ["/home/all/x", "/home/all", "/home/a"] {
+        assert_eq!(of(me).remove(&at(path)), Ok(()));
+    }
+
+    assert_eq!(replace_secret(&at("/secret"), b"key"), Ok(()));
+    assert_eq!(get(me, "/secret"), refused);
+    assert_eq!(get(User::ROOT, "/secret"), Ok(()));
+    // Rights are kept on the disk.
+    lock().forget();
+    assert_eq!(owner("/secret"), Ok((User::ROOT, rights::PRIVATE)));
+    for path in ["/home/b", "/home", "/secret"] {
+        assert_eq!(remove(&at(path)), Ok(()));
+    }
 }
 
 fn test_full_disk() {

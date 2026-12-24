@@ -2,9 +2,13 @@
 
 use super::interrupts::{self, read_apic, write_apic};
 use super::{port, processors};
+use crate::power::rest;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 pub const TICKS_PER_SECOND: u64 = 100;
+/// How many times slower it ticks while the device rests. The clock below still
+/// needs a tick every few seconds.
+const SLOWER: u32 = 10;
 
 /// How fast the power management timer counts, on every PC.
 const PM_TIMER_SPEED: u64 = 3_579_545;
@@ -21,6 +25,8 @@ static PORT: AtomicU16 = AtomicU16::new(0);
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 /// The same at the time when the clock started.
 static CLOCK_START: AtomicU64 = AtomicU64::new(0);
+/// The number of `ticks` at that time.
+static FIRST_TICKS: AtomicU64 = AtomicU64::new(0);
 /// What the APIC's timer counts down from for each tick. It has the same speed
 /// on all processors. Zero means that the timer does not run.
 static PERIOD: AtomicU32 = AtomicU32::new(0);
@@ -32,8 +38,17 @@ pub fn is_running() -> bool {
 
 /// Called by the interrupt handler, on every processor.
 pub fn tick() {
-    processors::this().ticks.fetch_add(1, Ordering::Relaxed);
+    let processor = processors::this();
+    processor.ticks.fetch_add(1, Ordering::Relaxed);
     steps();
+    // Each processor can only change its own timer.
+    let is_resting = rest::is_resting();
+    if processor.is_slow.swap(is_resting, Ordering::Relaxed) != is_resting {
+        let factor = if is_resting { SLOWER } else { 1 };
+        let period = PERIOD.load(Ordering::Relaxed).saturating_mul(factor);
+        // SAFETY: the timer of this processor runs already.
+        unsafe { write_apic(interrupts::TIMER_START, period) };
+    }
 }
 
 fn read_pm_timer(port: u16) -> u32 {
@@ -66,6 +81,21 @@ pub fn milliseconds() -> u64 {
 
 pub fn microseconds() -> u64 {
     time_in(1_000_000)
+}
+
+/// Counts all the time, and takes almost none to read. The speed depends on the
+/// processor.
+pub fn ticks() -> u64 {
+    // SAFETY: every 64-bit processor can do this.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// About how many microseconds a number of ticks takes.
+pub fn microseconds_of(count: u64) -> u64 {
+    // Both clocks have run since the same moment, which says how fast the ticks are.
+    let passed = microseconds();
+    let all = ticks().saturating_sub(FIRST_TICKS.load(Ordering::Relaxed));
+    (u128::from(count) * u128::from(passed) / u128::from(all.max(1))) as u64
 }
 
 /// Waits without letting anything else run. Returns whether `done` came true in
@@ -133,6 +163,7 @@ pub unsafe fn init(pm_timer: Option<u16>) -> Result<(), &'static str> {
         let now = read_pm_timer(port).into();
         CLOCK.store(now, Ordering::Relaxed);
         CLOCK_START.store(now, Ordering::Relaxed);
+        FIRST_TICKS.store(ticks(), Ordering::Relaxed);
         PORT.store(port, Ordering::Relaxed);
         PERIOD.store(period, Ordering::Relaxed);
         start_here();

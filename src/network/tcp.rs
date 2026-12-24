@@ -178,6 +178,8 @@ pub struct Connection {
     /// lost, slower once it has reached the limit.
     allowed: u32,
     limit: u32,
+    /// The most data that may be in one, in either direction.
+    largest: u16,
     packet_size: u32,
     /// How often the other end asked for the same byte again.
     repeated: u32,
@@ -230,6 +232,7 @@ impl Connection {
             room: 0,
             allowed: 10 * u32::from(LARGEST),
             limit: u32::MAX,
+            largest: LARGEST,
             packet_size: SMALLEST.into(),
             repeated: 0,
             send_first_again: false,
@@ -269,8 +272,14 @@ impl Connection {
         Ok(connection)
     }
 
+    /// For networks that only let smaller packets through.
+    pub fn limit_packets(&mut self, largest: u16) {
+        self.largest = self.largest.min(largest);
+        self.packet_size = self.packet_size.min(largest.into());
+    }
+
     fn learn_from_start(&mut self, start: &Segment) {
-        let size = start.largest.unwrap_or(SMALLEST).clamp(64, LARGEST);
+        let size = start.largest.unwrap_or(SMALLEST).clamp(64, self.largest);
         self.packet_size = size.into();
         self.allowed = 10 * self.packet_size;
         self.room = start.room.into();
@@ -311,6 +320,11 @@ impl Connection {
         }
     }
 
+    /// Would `receive` return something?
+    pub fn has_input(&self) -> bool {
+        self.received.len() > 0 || self.has_other_ended || self.problem.is_some()
+    }
+
     /// Nothing more will be sent after what is in the buffer.
     pub fn close(&mut self, now: u64) {
         if !self.is_closed {
@@ -330,6 +344,12 @@ impl Connection {
     /// Has everything arrived, in both directions, and does the other end know?
     pub fn is_done(&self) -> bool {
         self.is_end_confirmed && self.has_other_ended && !self.must_confirm
+    }
+
+    /// Gives the memory for data back, once it is done and nobody reads the rest.
+    pub fn release_memory(&mut self) {
+        self.to_send.release();
+        self.received.release();
     }
 
     /// Can it be forgotten? This is only for closed ones.
@@ -383,7 +403,7 @@ impl Connection {
                 if self.state == State::Asking {
                     (segment.flags, segment.confirmed) = (START, 0);
                 }
-                segment.largest = Some(LARGEST);
+                segment.largest = Some(self.largest);
                 self.known_room = segment.room;
                 send(segment);
                 self.count_sent(1, now);

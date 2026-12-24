@@ -1,22 +1,28 @@
 //! The command prompt.
 
+mod people;
+mod wifi;
+
 use crate::abi::{BLOCK_SIZE, Ending, Error};
 use crate::boot::acpi::Hardware;
 use crate::boot::firmware::{self, Location};
 use crate::boot::smbios::Device;
 use crate::boot::uefi::BootInfo;
+use crate::clock;
 use crate::cpu::processors;
 use crate::input::keyboard::{self, Key};
 use crate::memory::frames::FRAME_SIZE;
+use crate::process::background;
 use crate::{
     FRAMES,
     console::log,
     cpu,
     drivers::{disk, ps2, sound, usb},
-    network, print, println,
+    files, network, power, print, println,
     process::program,
     process::task,
     unofs::{self, Path},
+    users::{self, User, sudo},
 };
 use core::fmt;
 use core::net::Ipv4Addr;
@@ -41,7 +47,7 @@ struct Command {
     run: fn(&System, &str),
 }
 
-const COMMANDS: [Command; 32] = [
+const COMMANDS: [Command; 39] = [
     Command {
         name: "help",
         argument: "",
@@ -106,7 +112,7 @@ const COMMANDS: [Command; 32] = [
         name: "mkdir",
         argument: "{folder}",
         description: "make a folder",
-        run: |_, path| with_path(path, unofs::make_folder),
+        run: |_, path| with_path(path, files::make_folder),
     },
     Command {
         name: "read",
@@ -130,25 +136,55 @@ const COMMANDS: [Command; 32] = [
         name: "copy",
         argument: "{file} {to}",
         description: "copy a file",
-        run: |_, line| with_two_paths(line, copy_file),
+        run: |_, line| with_two_paths(line, files::copy),
     },
     Command {
         name: "move",
         argument: "{path} {to}",
         description: "move or rename a file or folder",
-        run: |_, line| with_two_paths(line, unofs::move_to),
+        run: |_, line| with_two_paths(line, files::move_to),
     },
     Command {
         name: "remove",
         argument: "{path}",
         description: "delete a file or an empty folder",
-        run: |_, path| with_path(path, unofs::remove),
+        run: |_, path| with_path(path, files::remove),
     },
     Command {
         name: "format",
         argument: "",
         description: "delete all files on the unoKernel partition",
         run: |_, answer| format_storage(answer),
+    },
+    Command {
+        name: "sudo",
+        argument: "{command}",
+        description: "run a command as root, who may do everything",
+        run: |system, line| people::run_as_root(system, line),
+    },
+    Command {
+        name: "users",
+        argument: "{change} {name}",
+        description: "list the users, or add, remove, password",
+        run: |_, line| people::list_or_change(line),
+    },
+    Command {
+        name: "signin",
+        argument: "",
+        description: "let someone else use the device",
+        run: |_, _| people::change_user(),
+    },
+    Command {
+        name: "signout",
+        argument: "",
+        description: "stop all programs of this user",
+        run: |_, _| people::sign_out(),
+    },
+    Command {
+        name: "name",
+        argument: "{name}",
+        description: "show or change what the device is called",
+        run: |_, name| people::name_device(name),
     },
     Command {
         name: "beep",
@@ -167,6 +203,18 @@ const COMMANDS: [Command; 32] = [
         argument: "",
         description: "show network cards and addresses",
         run: |_, _| network::print_all(),
+    },
+    Command {
+        name: "battery",
+        argument: "",
+        description: "show the battery and the lid of a laptop",
+        run: |_, _| power::print_state(),
+    },
+    Command {
+        name: "wifi",
+        argument: "{join} {network}",
+        description: "show or join Wi-Fi networks, or leave, forget, restart",
+        run: |_, line| wifi::run(line),
     },
     Command {
         name: "lookup",
@@ -202,7 +250,7 @@ const COMMANDS: [Command; 32] = [
         name: "time",
         argument: "",
         description: "show the date and time",
-        run: |_, _| match firmware::time() {
+        run: |_, _| match clock::time() {
             Some(time) => println!("{time}"),
             None => println!("the device has no clock"),
         },
@@ -248,9 +296,22 @@ pub fn run(system: &System) -> ! {
         keyboard::read_key(Some(SPLASH_TIME));
     }
     log::end_splash();
+    if let Err(error) = users::init() {
+        println!("the folders of the users are not complete: {error}");
+    }
+    background::start_all();
+    // Until someone has signed in, the commands may not change anything. The
+    // desktop lets people do that.
+    let user = users::only_user().unwrap_or(User::NOBODY);
+    if let Err(error) = users::sign_in(user, "") {
+        println!("{error}");
+    }
     autostart(system);
     let mut line = Line::new();
     loop {
+        if task::account() == User::NOBODY {
+            people::sign_in();
+        }
         print!("{}", Prompt(task::folder()));
         line.read();
         execute(system, line.as_str());
@@ -273,7 +334,7 @@ impl fmt::Display for Prompt {
 /// Gets the commands to run at the start, from wherever they are.
 fn read_autostart<'a>(system: &System, buffer: &'a mut [u8; BLOCK_SIZE]) -> &'a str {
     let path = Path::TOP.join(AUTOSTART);
-    let count = path.and_then(|path| unofs::read(&path, 0, buffer));
+    let count = path.and_then(|path| files::read(&path, 0, buffer));
     let count = count.unwrap_or_else(|_| {
         let file = system.info.files.autostart;
         buffer[..file.len()].copy_from_slice(file);
@@ -338,6 +399,8 @@ pub fn execute(system: &System, line: &str) {
 struct Line {
     bytes: [u8; LINE_LENGTH],
     length: usize,
+    /// Shows stars instead of the text.
+    is_secret: bool,
 }
 
 impl Line {
@@ -345,6 +408,14 @@ impl Line {
         Self {
             bytes: [0; LINE_LENGTH],
             length: 0,
+            is_secret: false,
+        }
+    }
+
+    fn secret() -> Self {
+        Self {
+            is_secret: true,
+            ..Self::new()
         }
     }
 
@@ -359,7 +430,7 @@ impl Line {
             Key::Character(character) if character.is_ascii() && self.length < LINE_LENGTH => {
                 self.bytes[self.length] = character as u8;
                 self.length += 1;
-                print!("{character}");
+                print!("{}", if self.is_secret { '*' } else { character });
             }
             Key::Backspace if self.length > 0 => {
                 self.length -= 1;
@@ -414,7 +485,7 @@ fn begin(line: &str, parent: Option<u64>) -> Option<(&str, u64)> {
         return None;
     }
     let (name, argument) = line.split_once(' ').unwrap_or((line, ""));
-    match program::start(name, argument.trim_start(), parent) {
+    match program::start(name, argument.trim_start(), parent, None) {
         Ok(id) => Some((name, id)),
         Err(error) => {
             println!("cannot run \"{name}\": {error}");
@@ -427,7 +498,17 @@ fn run_program(line: &str) {
     let Some((name, id)) = begin(line, Some(task::current_id())) else {
         return;
     };
-    match task::wait_for_program(id) {
+    sudo::set_prompt(true);
+    let ending = loop {
+        match task::wait_for_program_or(id, sudo::is_for_prompt) {
+            Ok(Some(ending)) => break Ok(ending),
+            Ok(None) => people::decide(),
+            Err(error) => break Err(error),
+        }
+    };
+    sudo::set_prompt(false);
+    people::check_guard(id);
+    match ending {
         Ok(Ending::Exited(code)) if code != 0 => println!("{name} ended with code {code}"),
         Ok(Ending::Stopped) => println!("\n{name} was stopped"),
         // The kernel has reported crashes already.
@@ -442,9 +523,12 @@ fn start_program(line: &str) {
 }
 
 fn list_tasks() {
-    for task in task::describe_all().into_iter().flatten() {
+    for task in task::describe_all() {
         let kind = if task.is_program { "program" } else { "kernel" };
         print!("  {:<5}{kind:<9}{:<9}{}", task.id, task.state, task.name);
+        if task.threads > 1 {
+            print!(", {} threads", task.threads);
+        }
         match task.processor {
             Some(processor) if processors::count() > 1 => println!(" (on thread {processor})"),
             _ => println!(),
@@ -453,7 +537,7 @@ fn list_tasks() {
 }
 
 fn stop_program(number: &str) {
-    let result = number.parse().map(|id| task::stop(id, None));
+    let result = number.parse().map(task::stop_other);
     if result != Ok(Ok(())) {
         println!("there is no program with this number, try \"tasks\"");
     }
@@ -500,7 +584,7 @@ fn with_two_paths(line: &str, action: impl FnOnce(&Path, &Path) -> Result<(), Er
 
 fn list_folder(path: &Path) -> Result<(), Error> {
     let mut place = 0;
-    while let Some((next, entry)) = unofs::list(path, place)? {
+    while let Some((next, entry)) = files::list(path, place)? {
         if entry.is_folder() {
             println!("  {:>12}  {}", "folder", entry.name());
         } else {
@@ -515,7 +599,7 @@ fn list_folder(path: &Path) -> Result<(), Error> {
 }
 
 fn change_folder(path: &Path) -> Result<(), Error> {
-    if !unofs::describe(path)?.is_folder() {
+    if !files::describe(path)?.is_folder() {
         return Err(Error::NotAFolder);
     }
     task::set_folder(*path);
@@ -526,7 +610,7 @@ fn show_file(path: &Path) -> Result<(), Error> {
     let mut buffer = [0; BLOCK_SIZE];
     let (mut offset, mut last) = (0, b'\n');
     loop {
-        let count = unofs::read(path, offset, &mut buffer)?;
+        let count = files::read(path, offset, &mut buffer)?;
         if count == 0 || keyboard::take_key() == Some(Key::Stop) {
             break;
         }
@@ -560,53 +644,30 @@ fn write_file(line: &str, is_new: bool) {
     report(path, |path| {
         let (length, mut source) = (data.len() as u64, unofs::from_slice(data));
         if is_new {
-            unofs::replace(path, length, &mut source)
+            files::replace(path, length, &mut source)
         } else {
-            unofs::write(path, None, length, &mut source)
+            files::write(path, None, length, &mut source)
         }
     });
-}
-
-fn copy_file(from: &Path, to: &Path) -> Result<(), Error> {
-    if unofs::describe(from)?.is_folder() {
-        return Err(Error::IsAFolder);
-    }
-    match unofs::describe(to) {
-        Ok(_) => return Err(Error::AlreadyExists),
-        Err(Error::NotFound) => {}
-        Err(error) => return Err(error),
-    }
-    unofs::write(to, None, 0, &mut unofs::from_slice(&[]))?;
-    let mut buffer = [0; BLOCK_SIZE];
-    let mut offset = 0;
-    loop {
-        let result = unofs::read(from, offset, &mut buffer).and_then(|count| {
-            let mut source = unofs::from_slice(&buffer[..count]);
-            unofs::write(to, Some(offset), count as u64, &mut source).map(|()| count)
-        });
-        match result {
-            Ok(0) => return Ok(()),
-            Ok(count) => offset += count as u64,
-            Err(error) => {
-                // Half a copy would look like a whole one.
-                let _ = unofs::remove(to);
-                return Err(error);
-            }
-        }
-    }
 }
 
 fn format_storage(answer: &str) {
     if unofs::state() == unofs::State::Missing {
         println!("{}", Error::NoStorage);
+    } else if task::user() != User::ROOT {
+        println!("{}, try \"sudo format\"", Error::NotAllowed);
     } else if answer != "yes" {
         println!("this deletes everything on the unoKernel partition, for good");
-        println!("if that is what you want, type \"format yes\"");
+        println!("if that is what you want, type \"sudo format yes\"");
     } else {
         match unofs::format() {
             Ok(()) => {
-                task::set_folder(Path::TOP);
-                println!("done");
+                // All users are gone as well, so this starts from the beginning.
+                people::sign_out();
+                match users::init() {
+                    Ok(()) => println!("done"),
+                    Err(error) => println!("the users have no folders: {error}"),
+                }
             }
             Err(error) => println!("this did not work: {error}"),
         }
@@ -759,7 +820,7 @@ fn system_information(system: &System) {
     }
     println!("  firmware   {}", info.firmware);
     println!("  uefi       {}", info.uefi_version);
-    if let Some(time) = firmware::time() {
+    if let Some(time) = clock::time() {
         println!("  time       {time}");
     }
     let uptime = Uptime(cpu::timer::milliseconds() / 1000);
@@ -852,7 +913,7 @@ fn test_files(system: &System) {
     let is = |path: &str, expected: &[u8]| {
         let mut buffer = [0; 100];
         let path = Path::TOP.join(path).expect("the path is fine");
-        unofs::read(&path, 0, &mut buffer).is_ok_and(|count| &buffer[..count] == expected)
+        files::read(&path, 0, &mut buffer).is_ok_and(|count| &buffer[..count] == expected)
     };
     for line in [
         "mkdir /shell",
@@ -885,7 +946,7 @@ fn test_files(system: &System) {
         execute(system, line);
     }
     let path = Path::TOP.join("shell").expect("the path is fine");
-    assert_eq!(unofs::describe(&path).err(), Some(Error::NotFound));
+    assert_eq!(files::describe(&path).err(), Some(Error::NotFound));
 }
 
 pub fn self_test(system: &System) {
@@ -958,6 +1019,13 @@ pub fn self_test(system: &System) {
         "network",
         "ping",
         "ping 10.0.2.2",
+        "wifi",
+        "wifi join",
+        "wifi join 1",
+        "wifi forget nowhere",
+        "wifi leave",
+        "wifi restart",
+        "wifi dance",
         "lookup",
         "lookup localhost",
         "lookup not a name",

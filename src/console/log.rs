@@ -2,9 +2,11 @@
 
 use crate::console::screen::{Console, Framebuffer, PanicScreen};
 use crate::cpu::{self, processors};
+use crate::drivers::pci::SharedMemory;
+use crate::power::rest;
 use crate::{drivers::serial::Serial, util::sync::SpinLock};
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static SCREEN: SpinLock<Option<Console>> = SpinLock::new(None);
 static PANIC_SCREEN: SpinLock<Option<PanicScreen>> = SpinLock::new(None);
@@ -13,6 +15,11 @@ static PANICKING: AtomicUsize = AtomicUsize::new(NONE);
 const NONE: usize = usize::MAX;
 /// Is there a loading bar to move?
 static SPLASHING: AtomicBool = AtomicBool::new(false);
+/// The program that draws on the screen, or zero.
+static PAINTER: AtomicU64 = AtomicU64::new(0);
+
+/// What was on the screen before the device rested. This never gets freed.
+static SAVED: SpinLock<Option<SharedMemory>> = SpinLock::new(None);
 
 /// What the kernel shows while it starts, unless the system has its own.
 const LOGO: &[u8] = include_bytes!("../../assets/logo.png");
@@ -85,6 +92,12 @@ pub fn start_panic() {
         Ok(_) => {
             processors::stop_others();
             end_splash();
+            if PAINTER.swap(0, Ordering::Relaxed) != 0
+                && let Some(mut screen) = SCREEN.try_lock()
+                && let Some(console) = screen.as_mut()
+            {
+                console.uncover();
+            }
         }
         // Reporting it can crash as well.
         Err(other) if other == me => {}
@@ -127,12 +140,60 @@ fn with_console(action: impl FnOnce(&mut Console)) {
     }
 }
 
+/// Draws a part of a row for a program, which covers the text from then on.
+/// Returns whether there is a screen.
+pub fn draw_row(painter: u64, x: usize, y: usize, pixels: &[u32]) -> bool {
+    let mut screen = SCREEN.lock();
+    let Some(console) = screen.as_mut() else {
+        return false;
+    };
+    if PAINTER.swap(painter, Ordering::Relaxed) != painter {
+        console.cover();
+    }
+    console.draw_row(x, y, pixels);
+    true
+}
+
+/// Shows the text again, if this program has covered it.
+pub fn leave_screen(painter: u64) {
+    let result = PAINTER.compare_exchange(painter, 0, Ordering::Relaxed, Ordering::Relaxed);
+    if result.is_ok() {
+        with_console(Console::uncover);
+    }
+}
+
+/// Makes the screen black, and remembers what was there. Without enough memory
+/// for that, it stays as it is.
+pub fn darken() {
+    let mut saved = SAVED.lock();
+    let mut screen = SCREEN.lock();
+    let Some(console) = screen.as_mut() else {
+        return;
+    };
+    if saved.is_none() {
+        *saved = SharedMemory::new_block(console.bytes()).ok();
+    }
+    if let Some(saved) = saved.as_ref() {
+        console.darken(saved);
+    }
+}
+
+pub fn brighten() {
+    let saved = SAVED.lock();
+    if let Some(saved) = saved.as_ref() {
+        with_console(|console| console.brighten(saved));
+    }
+}
+
 pub fn clear_screen() {
     with_console(Console::clear);
 }
 
 /// Shows or hides a mark where the next character goes.
 pub fn show_cursor(visible: bool) {
+    if rest::is_resting() {
+        return;
+    }
     with_console(|console| console.show_cursor(visible));
 }
 

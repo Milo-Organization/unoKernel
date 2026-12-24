@@ -1,10 +1,12 @@
-//! A simulated access point, to test everything that a radio is not needed for.
-//! It sends back every packet that it gets.
+//! A simulated access point, which a simulated card talks with. It sends back
+//! every packet that it gets.
 
 use super::frame::{self, EVERYONE, Frame};
 use super::keys::{self, KEY_MESSAGE, TestNetwork};
-use super::{Problem, Radio, Security, Station, Step};
-use crate::drivers::network::{FRAME_CAPACITY, HardwareAddress};
+use super::station::{MAX_WANTED, Problem, Security, Station, Step, Wanted};
+use crate::drivers::network::ax200::Card;
+use crate::drivers::network::ax200::simulated::{Air, Fault, Simulated, new_card};
+use crate::drivers::network::{FRAME_CAPACITY, HardwareAddress, Radio};
 use crate::util::sha1;
 
 const OWN: HardwareAddress = [2, 0, 0, 0, 0, 1];
@@ -22,7 +24,6 @@ struct AccessPoint {
     /// Ignores this many answers to the third message, as if they got lost.
     lost_answers: u32,
     has_sent_third: bool,
-    channel: u8,
     number: u16,
     frames: [Option<Frame>; MAX_FRAMES],
     /// The last packet with content, which someone could have recorded.
@@ -40,7 +41,6 @@ impl AccessPoint {
             is_in_reach: true,
             lost_answers: 0,
             has_sent_third: false,
-            channel: 0,
             number: 0,
             frames: [const { None }; MAX_FRAMES],
             last_data: None,
@@ -63,7 +63,16 @@ impl AccessPoint {
         beacon.add(&[0; 8]);
         beacon.add(&[100, 0, 1 | (has_password as u8) << 4, 0]);
         beacon.add_element(frame::NAME, NAME);
-        beacon.add_element(frame::CHANNEL, &[CHANNEL]);
+        // The channel can be in one of two places.
+        let place = if self.number.is_multiple_of(2) {
+            frame::CHANNEL
+        } else {
+            frame::WIDE_CHANNEL
+        };
+        beacon.add_element(place, &[CHANNEL]);
+        // All devices that sleep wake up after the next one, and then for every
+        // third one.
+        beacon.add_element(5, &[1, 3, 0, 0]);
         if has_password {
             beacon.add_element(frame::SECURITY, &keys::SECURITY);
         }
@@ -89,7 +98,7 @@ impl AccessPoint {
         self.push(frame);
     }
 
-    fn handle(&mut self, packet: &[u8]) {
+    fn answer(&mut self, packet: &[u8]) {
         let received = frame::parse(packet).expect("it is not damaged");
         assert_eq!((received.to, received.from), (OWN, STATION));
         match received.kind {
@@ -193,49 +202,48 @@ impl AccessPoint {
     }
 }
 
-impl Radio for AccessPoint {
-    fn address(&self) -> HardwareAddress {
-        STATION
+impl Air for AccessPoint {
+    fn search(&mut self) {
+        self.send_beacon();
     }
 
-    fn channels(&self) -> &[u8] {
-        &[1, CHANNEL, 11]
-    }
-
-    fn set_channel(&mut self, channel: u8) {
-        self.channel = channel;
-    }
-
-    fn send(&mut self, packet: &[u8]) -> bool {
-        if self.is_in_reach && self.channel == CHANNEL {
-            self.handle(packet);
+    fn handle(&mut self, packet: &[u8], channel: u8) {
+        if self.is_in_reach && channel == CHANNEL {
+            self.answer(packet);
         }
-        true
     }
 
-    fn receive(&mut self, buffer: &mut [u8; frame::CAPACITY]) -> Option<usize> {
+    fn take(&mut self, buffer: &mut [u8; frame::CAPACITY]) -> Option<(usize, u8)> {
         let frame = self.frames[0].take()?;
         self.frames.rotate_left(1);
-        if !self.is_in_reach || self.channel != CHANNEL {
-            return Some(0);
+        if !self.is_in_reach {
+            return self.take(buffer);
         }
         let data = frame.as_slice();
         buffer[..data.len()].copy_from_slice(data);
-        Some(data.len())
+        Some((data.len(), CHANNEL))
     }
 }
 
+type Device = Station<Card<&'static mut Simulated<AccessPoint>>>;
+
+fn access_point(station: &mut Device) -> &mut AccessPoint {
+    &mut station.radio.bus().air
+}
+
+/// The card only looks at what is in the air after it has nothing else to do.
+fn receive(station: &mut Device, buffer: &mut [u8; FRAME_CAPACITY], now: u64) -> Option<usize> {
+    let length = station.receive(buffer, now);
+    length.or_else(|| station.receive(buffer, now))
+}
+
 /// Lets time pass until something is true, and returns whether that happened.
-fn run(
-    station: &mut Station<AccessPoint>,
-    now: &mut u64,
-    is_done: impl Fn(&Station<AccessPoint>) -> bool,
-) -> bool {
+fn run(station: &mut Device, now: &mut u64, is_done: impl Fn(&Device) -> bool) -> bool {
     let mut buffer = [0; FRAME_CAPACITY];
     for _ in 0..1000 {
         *now += 10;
         if now.is_multiple_of(100) {
-            station.radio.send_beacon();
+            access_point(station).send_beacon();
         }
         station.update(*now);
         while station.receive(&mut buffer, *now).is_some() {}
@@ -247,7 +255,7 @@ fn run(
 }
 
 /// Sends a packet, and checks that it comes back.
-fn check_echo(station: &mut Station<AccessPoint>, to: HardwareAddress, now: u64) {
+fn check_echo(station: &mut Device, to: HardwareAddress, now: u64) {
     let mut packet = [0; 200];
     packet[..6].copy_from_slice(&to);
     packet[6..12].copy_from_slice(&STATION);
@@ -257,49 +265,59 @@ fn check_echo(station: &mut Station<AccessPoint>, to: HardwareAddress, now: u64)
     }
     assert!(station.send(&packet));
     let mut buffer = [0; FRAME_CAPACITY];
-    assert_eq!(station.receive(&mut buffer, now), Some(packet.len()));
+    assert_eq!(receive(station, &mut buffer, now), Some(packet.len()));
     assert_eq!(buffer[12..packet.len()], packet[12..]);
     assert_eq!(buffer[..6], if to == EVERYONE { EVERYONE } else { STATION });
 }
 
 pub fn self_test() {
     const OTHER: HardwareAddress = [2, 0, 0, 0, 0, 3];
-    let start = |password| Station::new(AccessPoint::new(password), [1; 32]);
+    let start = |password| Station::new(new_card(AccessPoint::new(password)), [1; 32]);
+    let wanted = |name, password| Wanted::new(name, password).expect("it is fine");
     let mut now = 0;
     let mut buffer = [0; FRAME_CAPACITY];
 
     // Without a password.
     let mut open = start(None);
-    assert!(open.join(NAME, ""));
+    open.join(wanted(NAME, ""));
     assert!(run(&mut open, &mut now, Station::is_connected));
     check_echo(&mut open, OTHER, now);
     check_echo(&mut open, EVERYONE, now);
     // Someone uses the name of a network that should have a password.
-    assert!(open.join(NAME, PASSWORD));
-    let is_unsupported = |s: &Station<_>| s.problem == Some(Problem::Unsupported);
+    open.join(wanted(NAME, PASSWORD));
+    let is_unsupported = |s: &Device| s.problem == Some(Problem::Unsupported);
     assert!(run(&mut open, &mut now, is_unsupported));
 
     // With one.
     let mut station = start(Some(PASSWORD));
-    station.radio.lost_answers = 2;
-    assert!(!station.join(NAME, "short"));
-    assert!(station.join(NAME, PASSWORD));
+    access_point(&mut station).lost_answers = 2;
+    assert_eq!(Wanted::new(NAME, "short"), None);
+    assert_eq!(Wanted::new(&[b'x'; 33], ""), None);
+    // Both are fine, but only one is in reach.
+    let mut networks = [None; MAX_WANTED];
+    networks[0] = Some(wanted(b"nowhere", ""));
+    networks[1] = Some(wanted(NAME, PASSWORD));
+    station.use_networks(networks);
     assert!(run(&mut station, &mut now, Station::is_connected));
     let network = station.networks[0].expect("it was found");
     assert_eq!(network.name.to_text().as_str(), "miloNet");
     assert_eq!(
-        (network.channel, network.security),
-        (CHANNEL, Security::Password)
+        (network.channel, network.security, network.signal),
+        (CHANNEL, Security::Password, -52)
     );
     // The answers that got lost come again.
-    assert_eq!(station.receive(&mut buffer, now), None);
+    assert_eq!(receive(&mut station, &mut buffer, now), None);
+    // The card has to hear one more beacon to know about it.
+    let is_told = |s: &Device| s.radio.is_joined();
+    assert!(run(&mut station, &mut now, is_told));
+    assert_eq!(station.radio.bus().number(), Some(1));
     for _ in 0..20 {
         check_echo(&mut station, OTHER, now);
         check_echo(&mut station, EVERYONE, now);
     }
 
     // Someone sends an old packet again, one without encryption, or a changed one.
-    let (data, length) = station.radio.last_data.expect("there was one");
+    let (data, length) = access_point(&mut station).last_data.expect("there was one");
     let fakes: [fn(&mut [u8]); 3] = [
         |_| {},
         |data| data[1] &= !frame::IS_ENCRYPTED,
@@ -310,33 +328,50 @@ pub fn self_test() {
         fake.add(&data[frame::HEADER..length]);
         fake.as_mut_slice()[..frame::HEADER].copy_from_slice(&data[..frame::HEADER]);
         change(fake.as_mut_slice());
-        station.radio.push(fake);
-        assert_eq!(station.receive(&mut buffer, now), None);
+        access_point(&mut station).push(fake);
+        assert_eq!(receive(&mut station, &mut buffer, now), None);
     }
 
     // The network changes the key for packets to everyone.
-    let network = station.radio.network.as_mut().expect("there is a password");
+    let network = access_point(&mut station)
+        .network
+        .as_mut()
+        .expect("there is a password");
     let message = network.renew();
-    station.radio.send_key_message(message);
-    assert_eq!(station.receive(&mut buffer, now), None);
+    access_point(&mut station).send_key_message(message);
+    assert_eq!(receive(&mut station, &mut buffer, now), None);
     check_echo(&mut station, EVERYONE, now);
     check_echo(&mut station, OTHER, now);
 
     // It goes out of reach, and comes back.
-    station.radio.is_in_reach = false;
+    access_point(&mut station).is_in_reach = false;
     assert!(run(&mut station, &mut now, |s| !s.is_connected()));
     assert!(!station.send(&[0; 60]));
-    station.radio.is_in_reach = true;
+    access_point(&mut station).is_in_reach = true;
     assert!(run(&mut station, &mut now, Station::is_connected));
     check_echo(&mut station, OTHER, now);
     station.leave();
     assert!(!station.is_connected() && station.current.is_none());
 
-    assert!(station.join(NAME, "wrong password"));
-    let is_wrong = |s: &Station<_>| s.problem == Some(Problem::WrongPassword);
+    assert!(station.radio.bus().is_idle());
+
+    station.join(wanted(NAME, "wrong password"));
+    let is_wrong = |s: &Device| s.problem == Some(Problem::WrongPassword);
     assert!(run(&mut station, &mut now, is_wrong));
-    assert!(station.join(b"nowhere", ""));
-    let is_missing = |s: &Station<_>| s.problem == Some(Problem::NotFound);
+    station.join(wanted(b"nowhere", ""));
+    let is_missing = |s: &Device| s.problem == Some(Problem::NotFound);
     assert!(run(&mut station, &mut now, is_missing));
-    assert!(matches!(station.step, Step::Searching(_)));
+    assert!(matches!(station.step, Step::Waiting | Step::Searching));
+
+    // The card stops working, and works again after a new start.
+    station.join(wanted(NAME, PASSWORD));
+    assert!(run(&mut station, &mut now, Station::is_connected));
+    station.radio.bus().fault = Fault::Crash;
+    station.radio.search();
+    assert!(run(&mut station, &mut now, |s| s.current.is_none()));
+    assert!(!station.is_connected() && !station.send(&[0; 60]));
+    station.radio.bus().fault = Fault::None;
+    assert_eq!(station.radio.start(), Ok(()));
+    assert!(run(&mut station, &mut now, Station::is_connected));
+    check_echo(&mut station, OTHER, now);
 }

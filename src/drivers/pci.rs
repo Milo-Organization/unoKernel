@@ -53,6 +53,46 @@ pub fn devices() -> impl Iterator<Item = Device> {
 }
 
 impl Device {
+    /// The device in a place. It may not exist.
+    pub fn at(bus: u8, slot: u8, function: u8) -> Self {
+        Self {
+            bus,
+            slot,
+            function,
+        }
+    }
+
+    /// Reads 1, 2 or 4 bytes of the settings.
+    pub fn read_bytes(&self, offset: u8, size: u8) -> u32 {
+        self.select(offset);
+        let port = DATA + u16::from(offset & 3);
+        // SAFETY: as in `read`.
+        unsafe {
+            match size {
+                1 => port::read_u8(port).into(),
+                2 => port::read_u16(port).into(),
+                _ => port::read_u32(DATA),
+            }
+        }
+    }
+
+    /// Changes only these bytes, because writing some of the others would do
+    /// something.
+    ///
+    /// # Safety
+    /// The device has to be able to handle the change.
+    pub unsafe fn write_bytes(&self, offset: u8, size: u8, value: u32) {
+        self.select(offset);
+        let port = DATA + u16::from(offset & 3);
+        unsafe {
+            match size {
+                1 => port::write_u8(port, value as u8),
+                2 => port::write_u16(port, value as u16),
+                _ => port::write_u32(DATA, value),
+            }
+        }
+    }
+
     fn select(&self, offset: u8) {
         let address = 1 << 31
             | u32::from(self.bus) << 16
@@ -159,30 +199,58 @@ impl Device {
     /// # Safety
     /// The device must be ours.
     unsafe fn wake_up(&self) {
-        const HAS_CAPABILITIES: u32 = 1 << 20;
-        const POWER: u32 = 1;
-        if self.read(COMMAND) & HAS_CAPABILITIES == 0 {
+        const POWER: u8 = 1;
+        let Some(offset) = self.find_capability(POWER) else {
             return;
+        };
+        let state = self.read(offset + 4);
+        if state & 0b11 != 0 {
+            // SAFETY: the caller owns the device. Bit 15 would clear a flag.
+            unsafe { self.write(offset + 4, state & !(1 << 15 | 0b11)) };
+            task::sleep(20);
+        }
+    }
+
+    /// Finds the settings for something that not every device has.
+    fn find_capability(&self, wanted: u8) -> Option<u8> {
+        const HAS_CAPABILITIES: u32 = 1 << 20;
+        if self.read(COMMAND) & HAS_CAPABILITIES == 0 {
+            return None;
         }
         let mut offset = self.read(CAPABILITIES) as u8 & !3;
         // Damaged lists could go in circles.
         for _ in 0..48 {
             if offset < 0x40 {
-                return;
+                return None;
             }
             let capability = self.read(offset);
-            if capability & 0xFF == POWER {
-                let state = self.read(offset + 4);
-                if state & 0b11 != 0 {
-                    // SAFETY: the caller owns the device. Bit 15 would clear a
-                    // flag.
-                    unsafe { self.write(offset + 4, state & !(1 << 15 | 0b11)) };
-                    task::sleep(20);
-                }
-                return;
+            if capability as u8 == wanted {
+                return Some(offset);
             }
             offset = (capability >> 8) as u8 & !3;
         }
+        None
+    }
+
+    /// Did the firmware allow the device to say how fast it needs answers?
+    pub fn reports_latency(&self) -> bool {
+        const EXPRESS: u8 = 0x10;
+        const MORE_CONTROL: u8 = 0x28;
+        const REPORTS_LATENCY: u32 = 1 << 10;
+        self.find_capability(EXPRESS)
+            .and_then(|offset| offset.checked_add(MORE_CONTROL))
+            .is_some_and(|offset| self.read(offset) & REPORTS_LATENCY != 0)
+    }
+
+    /// Turns off a time limit that only Intel's Wi-Fi cards have. It could keep
+    /// the processor from saving power.
+    ///
+    /// # Safety
+    /// The device has to be such a card, and ours.
+    pub unsafe fn end_intel_retry_limit(&self) {
+        const SETTINGS: u8 = 0x40;
+        const LIMIT: u32 = 0xFF00;
+        unsafe { self.write(SETTINGS, self.read(SETTINGS) & !LIMIT) };
     }
 }
 
@@ -249,10 +317,16 @@ impl Registers {
     }
 }
 
-/// A page of memory that a device uses as well.
-pub struct SharedPage(Frame);
+/// Memory that a device uses as well. That is one page, or several in a row.
+pub struct SharedMemory {
+    first: Frame,
+    size: usize,
+}
 
-impl SharedPage {
+/// What most devices need.
+pub type SharedPage = SharedMemory;
+
+impl SharedMemory {
     /// `long_addresses` says whether the device can use memory above 4 GiB.
     pub fn new(long_addresses: bool) -> Result<Self, &'static str> {
         let mut frames = FRAMES.lock();
@@ -261,9 +335,22 @@ impl SharedPage {
         } else {
             frames.allocate_low()
         };
-        let page = Self(frame.ok_or("there is not enough memory that it can use")?);
-        page.clear();
-        Ok(page)
+        Self::from_frames(frame, 1)
+    }
+
+    /// Several pages in a row, which every device can use.
+    pub fn new_block(size: usize) -> Result<Self, &'static str> {
+        let pages = size.div_ceil(FRAME_SIZE as usize);
+        Self::from_frames(FRAMES.lock().allocate_low_block(pages), pages)
+    }
+
+    fn from_frames(first: Option<Frame>, pages: usize) -> Result<Self, &'static str> {
+        let memory = Self {
+            first: first.ok_or("there is not enough memory that it can use")?,
+            size: pages * FRAME_SIZE as usize,
+        };
+        memory.clear();
+        Ok(memory)
     }
 
     /// Gives the memory back.
@@ -271,27 +358,32 @@ impl SharedPage {
     /// # Safety
     /// The device must not use it any more.
     pub unsafe fn free(self) {
-        FRAMES.lock().free(self.0);
+        let mut frames = FRAMES.lock();
+        let start = self.address();
+        for address in (start..start + self.size as u64).step_by(FRAME_SIZE as usize) {
+            // SAFETY: all of these are ours, and nobody uses them after this.
+            frames.free(unsafe { Frame::from_address(address) });
+        }
     }
 
     pub fn address(&self) -> u64 {
-        self.0.address()
+        self.first.address()
     }
 
     pub fn clear(&self) {
-        // SAFETY: the page is ours, and nobody has a reference to it.
-        unsafe { ptr::write_bytes(self.address() as *mut u8, 0, FRAME_SIZE as usize) };
+        // SAFETY: the memory is ours, and nobody has a reference to it.
+        unsafe { ptr::write_bytes(self.address() as *mut u8, 0, self.size) };
     }
 
     fn at<T>(&self, offset: usize) -> *mut T {
-        assert!(offset + size_of::<T>() <= FRAME_SIZE as usize);
+        assert!(offset + size_of::<T>() <= self.size);
         assert!(offset.is_multiple_of(align_of::<T>()));
         (self.address() + offset as u64) as *mut T
     }
 
     /// `T` has to be a plain number, or an array of them.
     pub fn read<T: Copy>(&self, offset: usize) -> T {
-        // SAFETY: `at` checks that this is inside of the page.
+        // SAFETY: `at` checks that this is inside of the memory.
         unsafe { self.at::<T>(offset).read_volatile() }
     }
 
@@ -300,10 +392,10 @@ impl SharedPage {
         unsafe { self.at::<T>(offset).write_volatile(value) };
     }
 
-    /// Reads from the middle of the page, where only the kernel uses it.
+    /// Reads from the middle of the memory, where only the kernel uses it.
     pub fn read_bytes(&self, offset: usize, buffer: &mut [u8]) {
-        assert!(offset + buffer.len() <= FRAME_SIZE as usize);
-        // SAFETY: this is inside of the page, which is not part of the buffer.
+        assert!(offset + buffer.len() <= self.size);
+        // SAFETY: this is inside of the memory, which is not part of the buffer.
         unsafe {
             let from = (self.address() as *const u8).add(offset);
             ptr::copy_nonoverlapping(from, buffer.as_mut_ptr(), buffer.len());
@@ -311,7 +403,7 @@ impl SharedPage {
     }
 
     pub fn write_bytes(&self, offset: usize, data: &[u8]) {
-        assert!(offset + data.len() <= FRAME_SIZE as usize);
+        assert!(offset + data.len() <= self.size);
         // SAFETY: as above.
         unsafe {
             let to = (self.address() as *mut u8).add(offset);
@@ -320,16 +412,16 @@ impl SharedPage {
     }
 
     pub fn copy_to(&self, buffer: &mut [u8]) {
-        assert!(buffer.len() <= FRAME_SIZE as usize);
+        assert!(buffer.len() <= self.size);
         fence(Ordering::SeqCst);
-        // SAFETY: the page is at least this big, and is not part of the buffer.
+        // SAFETY: the memory is at least this big, and is not part of the buffer.
         unsafe {
             ptr::copy_nonoverlapping(self.at(0), buffer.as_mut_ptr(), buffer.len());
         }
     }
 
     pub fn copy_from(&self, data: &[u8]) {
-        assert!(data.len() <= FRAME_SIZE as usize);
+        assert!(data.len() <= self.size);
         // SAFETY: as above.
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.at(0), data.len()) };
     }

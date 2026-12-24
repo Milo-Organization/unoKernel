@@ -19,9 +19,37 @@
 #[path = "../../src/abi.rs"]
 pub mod abi;
 
+pub mod calendar;
+pub mod channels;
+#[expect(dead_code, reason = "the kernel needs more of it")]
+#[path = "../../src/util/checksum.rs"]
+mod checksum;
+pub mod color;
+pub mod drawing;
+#[path = "../../src/console/screen/font.rs"]
+mod font;
 mod heap;
+pub mod icons;
+pub mod keys;
+pub mod motion;
+pub mod outline;
+#[path = "../../src/util/png.rs"]
+pub mod png;
+pub mod qr_code;
+pub mod screen;
+pub mod shapes;
+pub mod status_icons;
+pub mod sync;
+pub mod system;
+pub mod tailscale;
+pub mod text;
+pub mod threads;
+pub mod tls;
+pub mod users;
+pub mod widgets;
+pub mod windows;
 
-pub use abi::{BLOCK_SIZE, Ending, Error, PAGE_SIZE};
+pub use abi::{BLOCK_SIZE, Ending, Error, FOREVER, PAGE_SIZE};
 pub use heap::Heap;
 
 use core::arch::asm;
@@ -110,12 +138,14 @@ pub fn clear_screen() {
     let _ = unsafe { call(abi::CLEAR, [0; 4]) };
 }
 
-/// Waits for a key. Backspace is `'\u{8}'` and Enter is `'\n'`.
+/// Waits for a key. Backspace is `'\u{8}'` and Enter is `'\n'`. The program ends
+/// if nobody can type anything any more, because its window is gone.
 pub fn read_key() -> char {
-    loop {
-        if let Some(key) = read_key_within(abi::FOREVER) {
-            return key;
-        }
+    // SAFETY: this takes no addresses.
+    let key = unsafe { call(abi::READ_KEY, [FOREVER, 0, 0, 0]) };
+    match key.map(|key| char::from_u32(key as u32)) {
+        Ok(key) => key.unwrap_or(char::REPLACEMENT_CHARACTER),
+        Err(_) => exit(0),
     }
 }
 
@@ -124,6 +154,13 @@ pub fn read_key_within(milliseconds: u64) -> Option<char> {
     // SAFETY: this takes no addresses.
     let key = unsafe { call(abi::READ_KEY, [milliseconds, 0, 0, 0]) }.ok()?;
     char::from_u32(key as u32)
+}
+
+/// Says whether this program handles Ctrl+C itself. It then gets `keys::TYPED_STOP`
+/// for that, and is not stopped.
+pub fn take_stop(does_so: bool) {
+    // SAFETY: this takes no addresses. It cannot fail.
+    let _ = unsafe { call(abi::TAKE_STOP, [does_so.into(), 0, 0, 0]) };
 }
 
 /// Lets someone type a line, and shows it. Returns the part of the buffer that
@@ -181,6 +218,21 @@ pub fn allocate(pages: usize) -> Result<&'static mut [u8], Error> {
     }
 }
 
+/// Fills a buffer with random numbers that nobody can guess.
+pub fn fill_with_random(buffer: &mut [u8]) {
+    let arguments = [buffer.as_mut_ptr() as u64, buffer.len() as u64, 0, 0];
+    // SAFETY: the buffer has this length.
+    let result = unsafe { call(abi::RANDOM, arguments) };
+    // Going on would mean using keys that anyone can guess.
+    assert!(result.is_ok(), "there are no random numbers");
+}
+
+pub fn random_number() -> u64 {
+    let mut bytes = [0; 8];
+    fill_with_random(&mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
 /// The size of the device's memory, and how much of that is free, in bytes.
 pub fn memory() -> (u64, u64) {
     // SAFETY: this takes no addresses.
@@ -202,6 +254,35 @@ impl Program {
         ];
         // SAFETY: the kernel only reads the texts.
         unsafe { call(abi::START, arguments) }.map(Self)
+    }
+
+    /// Starts a program that uses one end of a channel instead of the screen and
+    /// the keyboard. Whoever has the other end can show its text and type for it.
+    pub fn start_in(
+        name: &str,
+        argument: &str,
+        terminal: channels::Channel,
+    ) -> Result<Self, Error> {
+        let info = abi::StartInfo {
+            name: [name.as_ptr() as u64, name.len() as u64],
+            argument: [argument.as_ptr() as u64, argument.len() as u64],
+            terminal: terminal.number(),
+        };
+        // SAFETY: the kernel only reads all of this.
+        let id = unsafe { call(abi::START_IN, [&raw const info as u64, 0, 0, 0]) }?;
+        // It belongs to the other program now.
+        core::mem::forget(terminal);
+        Ok(Self(id))
+    }
+
+    /// For `Wait::any`, to find out when it has ended.
+    pub fn ended(&self) -> screen::Wait<'_> {
+        screen::Wait::new(abi::Source::PROGRAM, self.0)
+    }
+
+    /// The number that `system::tasks` has for it.
+    pub fn id(&self) -> u64 {
+        self.0
     }
 
     /// Waits until it ends. It gets the keyboard for that time, if this program
@@ -342,10 +423,18 @@ pub mod files {
         str::from_utf8(&buffer[..length as usize]).unwrap_or("/")
     }
 
-    /// How much room there is, and how much of that is free, in bytes.
+    /// How much room the kernel's own disk has, and how much of that is free, in
+    /// bytes.
     pub fn space() -> Result<(u64, u64), Error> {
-        // SAFETY: this takes no addresses.
-        unsafe { Ok((call(abi::SPACE, [0; 4])?, call(abi::SPACE, [1, 0, 0, 0])?)) }
+        space_at("/")
+    }
+
+    /// The same for the disk that a path is on.
+    pub fn space_at(path: &str) -> Result<(u64, u64), Error> {
+        let (address, length) = (path.as_ptr() as u64, path.len() as u64);
+        // SAFETY: the text stays there until the calls return.
+        let get = |which| unsafe { call(abi::SPACE, [which, address, length, 0]) };
+        Ok((get(0)?, get(1)?))
     }
 }
 
@@ -419,6 +508,64 @@ pub mod network {
         unsafe { call(abi::OWN_ADDRESS, [0; 4]) }.map(|address| (address as u32).into())
     }
 
+    /// Packets for certain addresses that come to this program instead of a network
+    /// card. They end when it gets dropped. Opening one takes root.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Tunnel(u64);
+
+    impl Tunnel {
+        /// This device has the address, and all others have the first `length` bits of
+        /// it in common. The name server is in there as well, and gets asked for names
+        /// that end with a dot and `names`, or that have no dot.
+        pub fn new(
+            address: Ipv4Addr,
+            length: u32,
+            name_server: Ipv4Addr,
+            names: &str,
+        ) -> Result<Self, Error> {
+            let mut info = abi::TunnelInfo {
+                address: address.to_bits(),
+                length,
+                name_server: name_server.to_bits(),
+                names_length: names.len() as u32,
+                names: [0; 64],
+            };
+            let place = info.names.get_mut(..names.len()).ok_or(Error::BadName)?;
+            place.copy_from_slice(names.as_bytes());
+            // SAFETY: the kernel only reads this.
+            unsafe { call(abi::OPEN_TUNNEL, [&raw const info as u64, 0, 0, 0]) }.map(Self)
+        }
+
+        /// Brings an IPv4 packet to this device, as if a network card had got it.
+        pub fn bring(&self, packet: &[u8]) -> Result<(), Error> {
+            let arguments = [self.0, 0, packet.as_ptr() as u64, packet.len() as u64];
+            // SAFETY: the kernel only reads the packet.
+            unsafe { call(abi::SEND_MESSAGE, arguments) }.map(|_| ())
+        }
+
+        /// Waits for an IPv4 packet that this device sends, but not longer than a
+        /// number of milliseconds, and returns its length. The buffer should have room
+        /// for `abi::MAX_MESSAGE` bytes.
+        pub fn take(&self, buffer: &mut [u8], timeout: u64) -> Result<usize, Error> {
+            let address = buffer.as_mut_ptr() as u64;
+            let arguments = [self.0, address, buffer.len() as u64, timeout];
+            // SAFETY: the buffer has this length.
+            let code = unsafe { call(abi::RECEIVE_MESSAGE, arguments) }?;
+            Ok((code >> 48) as usize)
+        }
+
+        /// For `Wait::any`, to find out when there is a packet.
+        pub fn input(&self) -> super::screen::Wait<'_> {
+            super::screen::Wait::new(abi::Source::CONNECTION, self.0)
+        }
+    }
+
+    impl Drop for Tunnel {
+        fn drop(&mut self) {
+            close(self.0);
+        }
+    }
+
     /// An address, and a port there.
     pub type Place = (Ipv4Addr, u16);
 
@@ -442,6 +589,11 @@ pub mod network {
     pub struct Connection(u64);
 
     impl Connection {
+        /// For `Wait::any`, to find out when there is something to receive.
+        pub fn input(&self) -> super::screen::Wait<'_> {
+            super::screen::Wait::new(abi::Source::CONNECTION, self.0)
+        }
+
         /// The longest time to wait is in milliseconds.
         pub fn new((address, port): Place, timeout: u64) -> Result<Self, Error> {
             let arguments = [address.to_bits().into(), port.into(), timeout, 0];
@@ -533,6 +685,11 @@ pub mod network {
 
         pub fn number(&self) -> u16 {
             self.number
+        }
+
+        /// For `Wait::any`, to find out when there is a message.
+        pub fn input(&self) -> super::screen::Wait<'_> {
+            super::screen::Wait::new(abi::Source::CONNECTION, self.id)
         }
 
         /// The message can have up to `abi::MAX_MESSAGE` bytes.

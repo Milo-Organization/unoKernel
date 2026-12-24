@@ -6,8 +6,9 @@ use super::{context, interrupts, processors};
 use crate::abi::Ending;
 use crate::console::log;
 use crate::memory::frames::FRAME_SIZE;
+use crate::process::{program, syscall, task};
 use crate::util::sync::BootCell;
-use crate::{print, println, process::syscall, process::task};
+use crate::{print, println};
 use core::arch::{asm, naked_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -339,6 +340,7 @@ extern "sysv64" fn handle(frame: &mut Frame) {
         match vector {
             context::SYSTEM_CALL => syscall::handle(frame),
             _ if is_interrupt => task::give_way(),
+            PAGE_FAULT if program::add_stack(address, 1) => {}
             _ => {
                 describe_crash(frame, vector, address);
                 task::finish(Ending::Crashed);
@@ -426,6 +428,7 @@ pub unsafe fn prepare() {
         interrupts::KEYBOARD => entry::<{ interrupts::KEYBOARD }>,
         interrupts::MOUSE => entry::<{ interrupts::MOUSE }>,
         interrupts::WAKE => entry::<{ interrupts::WAKE }>,
+        interrupts::FORGET => entry::<{ interrupts::FORGET }>,
         interrupts::SPURIOUS => entry::<{ interrupts::SPURIOUS }>,
         _ => entry::<{ interrupts::UNEXPECTED }>,
     };

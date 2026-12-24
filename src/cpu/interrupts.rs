@@ -20,6 +20,8 @@ pub const KEYBOARD: usize = 0x21;
 pub const MOUSE: usize = 0x22;
 /// From another processor, which has work for this one.
 pub const WAKE: usize = 0x23;
+/// From another processor, which has removed pages of a program.
+pub const FORGET: usize = 0x24;
 const APIC_ERROR: usize = 0xFE;
 /// Sent when an interrupt goes away before the CPU could take it.
 pub const SPURIOUS: usize = 0xFF;
@@ -89,6 +91,7 @@ pub fn handle(vector: usize) {
         }
         // Its only purpose is to end the sleep.
         WAKE => {}
+        FORGET => processors::on_forget(),
         KEYBOARD | MOUSE => crate::drivers::ps2::on_interrupt(),
         // This one must not be answered.
         SPURIOUS => return,
@@ -215,6 +218,7 @@ pub unsafe fn own_id() -> u32 {
 #[derive(Clone, Copy)]
 pub enum Interrupt {
     Wake,
+    Forget,
     /// Makes the other one wait for `Start`.
     Reset,
     /// Lets it run the code in a page below 1 MiB.
@@ -229,6 +233,7 @@ const ASSERT: u32 = 1 << 14;
 pub unsafe fn send(id: u32, interrupt: Interrupt) {
     let command = match interrupt {
         Interrupt::Wake => WAKE as u32,
+        Interrupt::Forget => FORGET as u32,
         Interrupt::Reset => 0b101 << 8,
         Interrupt::Start(page) => 0b110 << 8 | u32::from(page),
     };

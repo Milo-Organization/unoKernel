@@ -101,12 +101,21 @@ impl Buffer {
     }
 }
 
-impl Drop for Buffer {
-    fn drop(&mut self) {
+impl Buffer {
+    /// Gives the memory back. After this, nothing can go in any more.
+    pub fn release(&mut self) {
+        self.start = 0;
+        self.length = 0;
         for page in self.pages.iter_mut().filter_map(Option::take) {
             // SAFETY: no device has ever seen it.
             unsafe { page.free() };
         }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

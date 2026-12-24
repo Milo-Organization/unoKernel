@@ -3,9 +3,9 @@
 use super::exceptions::{self, Frame};
 use super::processors::Processor;
 use super::{registers, segments};
-use core::arch::x86_64::__cpuid_count;
+use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::arch::{asm, naked_asm};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// The number in a `Frame` that stands for a system call.
 pub const SYSTEM_CALL: usize = 0x101;
@@ -16,6 +16,8 @@ const CALL_SEGMENTS: u32 = 0xC000_0081;
 const CALL_ENTRY: u32 = 0xC000_0082;
 const CALL_CLEARED_FLAGS: u32 = 0xC000_0084;
 
+/// The base of the FS segment.
+const THREAD_POINTER: u32 = 0xC000_0100;
 /// What the `swapgs` instruction puts in the base of the GS segment.
 const HIDDEN_BASE: u32 = 0xC000_0102;
 
@@ -31,12 +33,14 @@ pub unsafe fn init(processor: &'static Processor) {
         asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4,
             options(nomem, nostack, preserves_flags));
     }
-    // Programs may use the vector registers that every 64-bit CPU has, which
-    // `VectorRegisters` keeps apart. Newer and bigger ones stay off.
+    // Programs may use the vector registers that every 64-bit CPU has, and those
+    // of AVX. `VectorRegisters` keeps them apart. Even bigger ones stay off.
+    let has_avx = can_save_avx();
     cr0 = cr0 & !(1 << 2 | 1 << 3) | 1 << 1 | 1 << 5;
     cr4 = cr4 | 1 << 9 | 1 << 10;
     // No performance counters, thread pointers or bigger registers.
     cr4 &= !(1 << 8 | 1 << 16 | 1 << 18);
+    cr4 |= u64::from(has_avx) << 18;
     // Hide the addresses of the kernel's tables, and keep the kernel from
     // running or using a program's memory by mistake, if the CPU can.
     cr4 |= u64::from(features.ecx >> 2 & 1) << 11;
@@ -47,6 +51,11 @@ pub unsafe fn init(processor: &'static Processor) {
     unsafe {
         asm!("mov cr0, {}", "mov cr4, {}", in(reg) cr0, in(reg) cr4,
             options(nostack, preserves_flags));
+        if has_avx {
+            asm!("xsetbv", in("ecx") 0, in("eax") SAVED_PARTS, in("edx") 0,
+                options(nostack, preserves_flags));
+            HAS_AVX.store(true, Ordering::Relaxed);
+        }
         registers::write(CALL_SEGMENTS, u64::from(segments::KERNEL_CODE) << 32);
         registers::write(CALL_ENTRY, system_call_entry as *const () as u64);
         registers::write(HIDDEN_BASE, &raw const *processor as u64);
@@ -84,28 +93,65 @@ unsafe extern "sysv64" fn system_call_entry() {
     )
 }
 
+/// Chooses the start of the FS segment for the program that runs next. The kernel
+/// does not use that segment.
+pub fn set_thread_pointer(address: u64) {
+    // SAFETY: the callers only pass on addresses that a program could have, so
+    // the CPU accepts them.
+    unsafe { registers::write(THREAD_POINTER, address) };
+}
+
+/// Can `VectorRegisters` keep the registers of AVX, too?
+static HAS_AVX: AtomicBool = AtomicBool::new(false);
+/// Floating point, vectors of 128 bits, and the other half of those with 256.
+const SAVED_PARTS: u32 = 0b111;
+/// How much memory that takes, on all CPUs.
+const SAVED_SIZE: usize = 512 + 64 + 256;
+
+fn can_save_avx() -> bool {
+    const SAVES_ALL_REGISTERS: u32 = 1 << 26;
+    const AVX: u32 = 1 << 28;
+    let wanted = SAVES_ALL_REGISTERS | AVX;
+    let layout = __cpuid_count(13, 2);
+    __cpuid(1).ecx & wanted == wanted && (layout.eax, layout.ebx) == (256, 512 + 64)
+}
+
 /// The floating point and vector registers. The kernel does not use them, so
 /// they only have to change when another program runs.
-#[repr(C, align(16))]
-pub struct VectorRegisters([u8; 512]);
+#[repr(C, align(64))]
+pub struct VectorRegisters([u8; SAVED_SIZE]);
 
 impl VectorRegisters {
     /// What a program starts with: zeros, and no exceptions for math errors.
     pub const fn new() -> Self {
-        let mut bytes = [0; 512];
+        let mut bytes = [0; SAVED_SIZE];
         (bytes[0], bytes[1]) = (0x7F, 0x03);
         (bytes[24], bytes[25]) = (0x80, 0x1F);
         Self(bytes)
     }
 
     pub fn save(&mut self) {
-        // SAFETY: this is the size and alignment that the instruction needs.
-        unsafe { asm!("fxsave64 [{}]", in(reg) self, options(nostack, preserves_flags)) };
+        // SAFETY: this is the size and alignment that the instructions need.
+        unsafe {
+            if HAS_AVX.load(Ordering::Relaxed) {
+                asm!("xsave64 [{}]", in(reg) self, in("eax") SAVED_PARTS, in("edx") 0,
+                    options(nostack, preserves_flags));
+            } else {
+                asm!("fxsave64 [{}]", in(reg) self, options(nostack, preserves_flags));
+            }
+        }
     }
 
     pub fn load(&self) {
         // SAFETY: the contents come from `new` or `save`.
-        unsafe { asm!("fxrstor64 [{}]", in(reg) self, options(nostack, preserves_flags)) };
+        unsafe {
+            if HAS_AVX.load(Ordering::Relaxed) {
+                asm!("xrstor64 [{}]", in(reg) self, in("eax") SAVED_PARTS, in("edx") 0,
+                    options(nostack, preserves_flags));
+            } else {
+                asm!("fxrstor64 [{}]", in(reg) self, options(nostack, preserves_flags));
+            }
+        }
     }
 }
 

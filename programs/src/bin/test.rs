@@ -6,6 +6,11 @@
 
 extern crate alloc;
 
+#[path = "test/limits.rs"]
+mod limits;
+#[path = "test/together.rs"]
+mod together;
+
 use core::arch::asm;
 use core::hint::black_box;
 use core::sync::atomic::AtomicU64;
@@ -36,6 +41,28 @@ fn main(argument: &str) {
             "check folder" => {
                 let length = files::read("folder/moved", 4000, &mut [0; 5]);
                 uno::exit(length.map_or(1, |length| length as u32));
+            }
+            "echo" => together::echo(false),
+            "echo stop" => together::echo(true),
+            "say" => return uno::print!("said"),
+            "stack" => uno::exit(together::use_much_stack()),
+            "user" => return limits::as_user(),
+            "nobody" => return limits::as_nobody(),
+            "background" => return limits::in_background(),
+            "root" => return limits::as_root(),
+            "sudo" => return limits::with_sudo(),
+            "sudo-start" => return limits::start_with_sudo(),
+            "sudo-often" => return limits::ask_often(),
+            "sudo-nobody" => return limits::ask_nobody(),
+            "limited" => return limits::as_limited(),
+            "limited-root" => return limits::as_limited_root(),
+            "thread-exit" => together::exit_from_thread(),
+            "thread-crash" => together::crash_in_thread(),
+            "thread-overflow" => together::overflow_in_thread(),
+            "use-released" => together::use_released_memory(),
+            "use-detached" => together::use_detached_memory(),
+            _ if argument.starts_with("shared ") => {
+                return together::use_shared(&argument[7..]);
             }
             "argument test" => uno::exit(argument.len() as u32),
             "read-null" => read(0),
@@ -70,13 +97,13 @@ unsafe fn run(address: u64) {
 
 #[inline(never)]
 #[allow(unconditional_recursion)]
-fn overflow(depth: u64) -> u64 {
+pub fn overflow(depth: u64) -> u64 {
     let filler = black_box([depth; 64]);
     overflow(depth + 1) + filler[0]
 }
 
 /// Passes numbers that make no sense for the call.
-fn try_call(number: u64, arguments: [u64; 4]) -> Result<u64, Error> {
+pub fn try_call(number: u64, arguments: [u64; 4]) -> Result<u64, Error> {
     // SAFETY: the kernel has to refuse these.
     unsafe { call(number, arguments) }
 }
@@ -86,10 +113,12 @@ fn test_everything() {
     test_registers();
     test_memory();
     test_heap();
+    uno::tls::self_test();
     test_bad_arguments();
     test_programs();
     test_files();
     test_devices();
+    together::test();
 
     let start = uno::uptime();
     uno::sleep(50);
@@ -304,12 +333,13 @@ fn test_bad_arguments() {
     assert_eq!(result, Err(Error::BadArgument));
     let result = try_call(abi::START, [data, 1 << 40, data, 0]);
     assert_eq!(result, Err(Error::BadArgument));
+    together::test_bad_arguments();
     for number in [11, 12, 13, 999, 1000, u64::MAX] {
         assert_eq!(try_call(number, [0; 4]), Err(Error::UnknownCall));
     }
 }
 
-fn start(argument: &str) -> Program {
+pub fn start(argument: &str) -> Program {
     Program::start("test", argument).expect("it can start")
 }
 
@@ -452,7 +482,7 @@ fn test_connections() {
         assert_eq!(one.receive(&mut buffer, 1000), Ok(0));
     }
     // There are more of these than places for connections.
-    for _ in 0..100 {
+    for _ in 0..300 {
         let one = Connection::new((own, 80), 1000).expect("someone listens");
         drop(listener.accept(1000).expect("someone connected"));
         assert_eq!(one.receive(&mut [0; 1], 1000), Ok(0));

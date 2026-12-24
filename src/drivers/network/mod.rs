@@ -1,10 +1,12 @@
 //! Network cards. What goes through them is up to `crate::network`.
 
+pub mod ax200;
 mod intel;
 mod realtek;
 
 use crate::drivers::pci::{self, SharedPage};
 use crate::drivers::usb::network as usb;
+use crate::network::wifi;
 use crate::util::text::Text;
 
 /// The longest packet, without the checksum that cards add by themselves.
@@ -25,6 +27,43 @@ trait Driver {
     fn receive(&mut self, buffer: &mut [u8; FRAME_CAPACITY]) -> Option<usize>;
 }
 
+/// The longest packet of Wi-Fi, with everything that it adds.
+pub const RADIO_CAPACITY: usize = 1600;
+
+/// An access point that we want to talk with.
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    pub address: HardwareAddress,
+    pub channel: u8,
+    /// The time between beacons, in units of 1024 microseconds.
+    pub interval: u16,
+}
+
+/// What the driver of a Wi-Fi card has to offer. `crate::network::wifi` does the
+/// rest. A few of these need some milliseconds, but none may wait for longer.
+pub trait Radio {
+    fn address(&self) -> HardwareAddress;
+    /// Why the card does not work any more, if that is so.
+    fn problem(&self) -> Option<&'static str>;
+    /// Listens on every channel for a bit. The beacons of access points come in
+    /// like all other packets.
+    fn search(&mut self);
+    fn is_searching(&mut self) -> bool;
+    /// Goes to the channel of an access point, and gets ready to talk with it.
+    fn prepare(&mut self, target: Target) -> bool;
+    /// The access point let us in, and gave us this number.
+    fn join(&mut self, number: u16);
+    /// Ends what `prepare` started, if it did.
+    fn leave(&mut self);
+    /// Sends a packet, without the checksum. The card repeats it until the
+    /// receiver confirms it.
+    fn send(&mut self, packet: &[u8]) -> bool;
+    /// Returns the length of the next packet.
+    fn receive(&mut self, buffer: &mut [u8; RADIO_CAPACITY]) -> Option<usize>;
+    /// How strong the last packet was, in dBm. Anything over -60 is good.
+    fn signal(&self) -> i8;
+}
+
 #[allow(
     clippy::large_enum_variant,
     reason = "there are only a few, and they never move"
@@ -33,6 +72,7 @@ pub enum Card {
     Intel(intel::Card),
     Realtek(realtek::Card),
     Usb(usb::Properties),
+    Wifi(wifi::Adapter),
 }
 
 impl Card {
@@ -41,6 +81,7 @@ impl Card {
             Self::Intel(card) => card,
             Self::Realtek(card) => card,
             Self::Usb(adapter) => adapter,
+            Self::Wifi(adapter) => adapter,
         }
     }
 
@@ -49,6 +90,7 @@ impl Card {
             Self::Intel(card) => card,
             Self::Realtek(card) => card,
             Self::Usb(adapter) => adapter,
+            Self::Wifi(adapter) => adapter,
         }
     }
 
@@ -136,6 +178,16 @@ impl Cards {
                 self.add(Card::Usb(adapter));
             }
         }
+        // It is not there while it starts, or if it does not work.
+        let wifi = wifi::adapter();
+        for place in &mut self.0 {
+            place.take_if(|card| matches!(card, Card::Wifi(known) if Some(*known) != wifi));
+        }
+        if let Some(wifi) = wifi
+            && !self.all().any(|card| matches!(card, Card::Wifi(_)))
+        {
+            self.add(Card::Wifi(wifi));
+        }
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Card> {
@@ -167,5 +219,28 @@ impl Driver for usb::Properties {
 
     fn receive(&mut self, buffer: &mut [u8; FRAME_CAPACITY]) -> Option<usize> {
         usb::receive(self.id, buffer)
+    }
+}
+
+impl Driver for wifi::Adapter {
+    fn name(&self) -> Text {
+        Text::new("Intel AX200 Wi-Fi".chars())
+    }
+
+    fn address(&self) -> HardwareAddress {
+        self.address
+    }
+
+    /// In a network, with the keys to use it.
+    fn is_connected(&self) -> bool {
+        wifi::is_connected()
+    }
+
+    fn send(&mut self, packet: &[u8]) -> bool {
+        wifi::send(packet)
+    }
+
+    fn receive(&mut self, buffer: &mut [u8; FRAME_CAPACITY]) -> Option<usize> {
+        wifi::receive(buffer)
     }
 }

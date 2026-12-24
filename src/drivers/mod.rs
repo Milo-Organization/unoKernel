@@ -5,6 +5,8 @@
 //! network cards, no matter which driver is behind them.
 
 pub mod disk;
+pub mod hid;
+pub mod i2c;
 pub mod network;
 pub mod pci;
 pub mod ps2;

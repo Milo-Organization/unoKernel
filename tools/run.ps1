@@ -66,7 +66,10 @@ function Build-Kernel($name, $features) {
     # Programs that someone else put there stay.
     $programs = Join-Path $folder 'esp/programs'
     New-Item -ItemType Directory -Force $programs | Out-Null
-    foreach ($source in Get-ChildItem -LiteralPath (Join-Path $root 'programs/src/bin') -Filter '*.rs') {
+    # Programs are single files, or folders with a main.rs.
+    $sources = Get-ChildItem -LiteralPath (Join-Path $root 'programs/src/bin') |
+        Where-Object { $_.Extension -eq '.rs' -or (Test-Path -LiteralPath (Join-Path $_.FullName 'main.rs')) }
+    foreach ($source in $sources) {
         # This one is only for the self tests.
         if ($source.BaseName -eq 'test' -and -not $Test) { continue }
         Copy-Item -LiteralPath (Join-Path $root "target/x86_64-unknown-none/$profileName/$($source.BaseName)") $programs

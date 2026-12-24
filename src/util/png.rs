@@ -29,6 +29,12 @@ pub struct Workspace {
     pixels: [Pixel; MAX_WIDTH],
 }
 
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Workspace {
     pub const fn new() -> Self {
         Self {

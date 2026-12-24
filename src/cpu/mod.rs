@@ -43,7 +43,7 @@ fn top_of<const N: usize>(stack: &'static BootCell<Stack<N>>) -> u64 {
 }
 
 /// How many tasks there can be at once, counting the kernel's own.
-pub const MAX_TASKS: usize = 64;
+pub const MAX_TASKS: usize = 256;
 
 type TaskStack = Stack<{ 64 * 1024 }>;
 

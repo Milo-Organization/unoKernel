@@ -76,6 +76,14 @@ impl<'a> Interface<'a> {
         parts(self.details).filter(move |part| part[1] == kind)
     }
 
+    /// How long the description of an input device's reports is.
+    pub fn report_description_size(&self) -> Option<usize> {
+        const DETAILS: u8 = 0x21;
+        let details = self.details(DETAILS).next()?;
+        let size = u16::from_le_bytes([*details.get(7)?, *details.get(8)?]);
+        Some(size.into())
+    }
+
     /// The first endpoint of a kind and direction.
     pub fn endpoint(&self, kind: u8, is_input: bool) -> Option<Endpoint> {
         let mut details = parts(self.details);

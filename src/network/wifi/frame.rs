@@ -1,11 +1,11 @@
 //! How Wi-Fi packets are put together, from the standard IEEE 802.11. Numbers in
 //! them have the smallest byte first.
 
-use crate::drivers::network::HardwareAddress;
+use crate::drivers::network::{HardwareAddress, RADIO_CAPACITY};
 
 pub const EVERYONE: HardwareAddress = [0xFF; 6];
 /// The longest packet, with everything that Wi-Fi adds.
-pub const CAPACITY: usize = 1600;
+pub const CAPACITY: usize = RADIO_CAPACITY;
 pub const HEADER: usize = 24;
 
 // The first byte of a packet.
@@ -32,6 +32,7 @@ pub const RATES: u8 = 1;
 pub const CHANNEL: u8 = 3;
 pub const SECURITY: u8 = 48;
 pub const MORE_RATES: u8 = 50;
+pub const WIDE_CHANNEL: u8 = 61;
 
 /// Comes before the kind of the content, which is the same as in Ethernet.
 pub const CONTENT_START: [u8; 6] = [0xAA, 0xAA, 3, 0, 0, 0];

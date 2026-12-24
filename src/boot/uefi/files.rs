@@ -48,6 +48,8 @@ struct LoadedImage {
     system_table: *mut c_void,
     /// The disk partition that the kernel came from.
     device: Handle,
+    /// Where the kernel is on it, in the same form as in boot entries.
+    path: *const u8,
 }
 
 #[repr(C)]
@@ -88,6 +90,7 @@ const NAME_OFFSET: usize = size_of::<FileInfo>();
 
 const _: () = {
     assert!(offset_of!(LoadedImage, device) == 24);
+    assert!(offset_of!(LoadedImage, path) == 32);
     assert!(offset_of!(File, read) == 32);
     assert!(offset_of!(File, set_position) == 56);
     assert!(offset_of!(FileInfo, attributes) == 72);
@@ -113,7 +116,7 @@ impl OpenFile {
     }
 
     fn open_named(&self, name: &str) -> Option<Self> {
-        let mut units = [0; 16];
+        let mut units = [0; 40];
         assert!(name.len() < units.len());
         let to = units.iter_mut();
         to.zip(name.encode_utf16())
@@ -156,13 +159,20 @@ impl Drop for OpenFile {
 /// What the kernel gets from its disk.
 #[derive(Clone, Copy)]
 pub struct Files {
+    /// The kernel itself, for when it gets installed.
+    pub kernel: Option<&'static [u8]>,
     /// Every file in the `programs` folder.
     pub programs: &'static [ProgramFile],
     /// The commands in `autostart.txt`.
     pub autostart: &'static [u8],
     /// The picture in `logo.png`, which replaces the logo of the kernel.
     pub logo: Option<&'static [u8]>,
+    /// What an Intel AX200 runs itself. It comes from Intel, not from us.
+    pub wifi_firmware: Option<&'static [u8]>,
 }
+
+/// Where that is, the way the firmware writes it.
+const WIFI_FIRMWARE: &str = "firmware\\iwlwifi-cc-a0-77.ucode";
 
 /// Loads everything that is there. Nothing has to be.
 ///
@@ -174,11 +184,11 @@ pub unsafe fn load(boot: &BootServices, image: Handle) -> Files {
     let top = unsafe { open_top(boot, image) };
     let folder = top.as_ref().and_then(|top| top.open_named("programs"));
     let autostart = top.as_ref().and_then(|top| top.open_named("autostart.txt"));
-    let logo = top.as_ref().and_then(|top| {
-        let file = top.open_named("logo.png")?;
+    let load_named = |name| {
+        let file = top.as_ref()?.open_named(name)?;
         let size = file.size().filter(|size| (1..=MAX_SIZE).contains(size))?;
         load_whole(boot, &file, size as usize)
-    });
+    };
     // SAFETY: this runs once, so there is no other reference.
     let programs = unsafe { PROGRAMS.get_mut() };
     let mut count = 0;
@@ -194,12 +204,21 @@ pub unsafe fn load(boot: &BootServices, image: Handle) -> Files {
             }
         }
     }
+    let kernel = || {
+        // SAFETY: the caller promises that this is the kernel's handle.
+        let name = unsafe { own_name(boot, image) }?;
+        let file = top.as_ref()?.open(name.as_ptr())?;
+        let size = file.size().filter(|size| (1..=MAX_SIZE).contains(size))?;
+        load_whole(boot, &file, size as usize)
+    };
     Files {
+        kernel: kernel(),
         programs: &programs[..count],
         autostart: autostart
             .and_then(|file| load_text(boot, &file))
             .unwrap_or(&[]),
-        logo,
+        logo: load_named("logo.png"),
+        wifi_firmware: load_named(WIFI_FIRMWARE),
     }
 }
 
@@ -226,6 +245,39 @@ unsafe fn open_top(boot: &BootServices, image: Handle) -> Option<OpenFile> {
         let system = find_interface(boot, device, &FILE_SYSTEM)?.cast::<FileSystem>();
         let open_volume = system.as_ref()?.open_volume;
         OpenFile::from(|root| open_volume(system, root))
+    }
+}
+
+/// Finds out what the file of the kernel is called.
+///
+/// # Safety
+/// The same as for `load`.
+unsafe fn own_name(boot: &BootServices, image: Handle) -> Option<[u16; 128]> {
+    let mut name = [0; 128];
+    // SAFETY: the firmware's list of steps ends with one of the kind 0x7F, and
+    // every step says how long it is.
+    unsafe {
+        let image = find_interface(boot, image, &LOADED_IMAGE)?.cast::<LoadedImage>();
+        let mut step = ptr::NonNull::new(image.as_ref()?.path.cast_mut())?.as_ptr();
+        let mut length = 0;
+        while *step != 0x7F {
+            let size = usize::from(u16::from_le_bytes([*step.add(2), *step.add(3)]));
+            if size < 4 {
+                return None;
+            }
+            if (*step, *step.add(1)) == (4, 4) {
+                for at in (4..size - 1).step_by(2) {
+                    let unit = u16::from_le_bytes([*step.add(at), *step.add(at + 1)]);
+                    // The last one stays zero, to mark the end.
+                    if unit != 0 && length < name.len() - 1 {
+                        name[length] = unit;
+                        length += 1;
+                    }
+                }
+            }
+            step = step.add(size);
+        }
+        (length > 0).then_some(name)
     }
 }
 

@@ -10,9 +10,10 @@ use super::layout::{
     Block, ENTRIES, Entry, HEADERS, Header, Kind, MAX_LEVELS, POINTERS, Pointer, capacity,
 };
 use super::path::{MAX_DEPTH, Path, is_same_name};
-use crate::abi::{BLOCK_SIZE, Error};
-use crate::boot::firmware;
+use crate::abi::{BLOCK_SIZE, Error, rights};
+use crate::clock;
 use crate::drivers::disk::{self, Storage};
+use crate::users::User;
 use crate::util::checksum::checksum;
 use core::ops::Range;
 
@@ -71,6 +72,8 @@ impl Way {
 const LEVELS: usize = MAX_LEVELS as usize + 1;
 
 pub struct Volume {
+    /// Who uses it right now.
+    pub user: User,
     storage: Option<Storage>,
     state: State,
     blocks: Blocks,
@@ -89,6 +92,7 @@ pub struct Volume {
 
 impl Volume {
     pub const NONE: Self = Self {
+        user: User::ROOT,
         storage: None,
         state: State::Missing,
         blocks: Blocks::NONE,
@@ -528,6 +532,17 @@ impl Volume {
         Ok(None)
     }
 
+    fn check_seen(&self, entry: &Entry) -> Result<(), Error> {
+        let may = entry.can_be_seen_by(self.user);
+        may.then_some(()).ok_or(Error::NotAllowed)
+    }
+
+    fn check_changed(&self, entry: &Entry) -> Result<(), Error> {
+        let may = entry.can_be_changed_by(self.user);
+        may.then_some(()).ok_or(Error::NotAllowed)
+    }
+
+    /// Finds something, as long as the user may look into all folders on the way.
     fn find(&mut self, path: &Path) -> Result<Way, Error> {
         let mut way = Way::new(self.top);
         for name in path.names() {
@@ -535,6 +550,7 @@ impl Volume {
             if !folder.is_folder() {
                 return Err(Error::NotAFolder);
             }
+            self.check_seen(&folder)?;
             let (place, entry) = self.find_entry(&folder, name)?.ok_or(Error::NotFound)?;
             way.push(place, entry)?;
         }
@@ -628,6 +644,7 @@ impl Volume {
     pub fn list(&mut self, path: &Path, place: u64) -> Result<Option<(u64, Entry)>, Error> {
         self.check_readable()?;
         let folder = self.find_folder(path)?.entry;
+        self.check_seen(&folder)?;
         let found = self.next_entry(&folder, place)?;
         Ok(found.map(|(place, entry)| (place + 1, entry)))
     }
@@ -639,6 +656,7 @@ impl Volume {
         if entry.is_folder() {
             return Err(Error::IsAFolder);
         }
+        self.check_seen(&entry)?;
         self.read_contents(&entry, offset, buffer)
     }
 
@@ -680,7 +698,7 @@ impl Volume {
         let mut way = match self.find(path) {
             Err(Error::NotFound) => {
                 let mut way = self.find_folder(&path.parent())?;
-                let entry = Entry::new(Kind::File).with_name(path.name());
+                let entry = self.new_entry(Kind::File, path.name(), &way.entry)?;
                 self.add_entry(&mut way, entry)?;
                 is_new = true;
                 way
@@ -690,9 +708,47 @@ impl Volume {
         if way.entry.is_folder() {
             return Err(Error::IsAFolder);
         }
+        self.check_changed(&way.entry)?;
         change(self, &mut way.entry)?;
         way.entry.changed = now();
         self.put_back(&way, is_new)
+    }
+
+    /// What someone makes is theirs, but root also makes things for others.
+    fn new_entry(&self, kind: Kind, name: &str, folder: &Entry) -> Result<Entry, Error> {
+        self.check_changed(folder)?;
+        let mut entry = Entry::new(kind).with_name(name);
+        entry.owner = if self.user == User::ROOT {
+            folder.owner
+        } else {
+            self.user
+        };
+        // A private folder protects what is in it anyway, and that may move.
+        entry.rights = folder.rights & rights::SHARED;
+        Ok(entry)
+    }
+
+    /// Changes whose something is, and what others may do with it.
+    pub fn set_rights(
+        &mut self,
+        path: &Path,
+        owner: Option<User>,
+        rights: u8,
+    ) -> Result<(), Error> {
+        self.check_writable()?;
+        let result = self.set_rights_at(path, owner, rights);
+        self.finish(result)
+    }
+
+    fn set_rights_at(&mut self, path: &Path, owner: Option<User>, rights: u8) -> Result<(), Error> {
+        let mut way = self.find(path)?;
+        let owner = owner.unwrap_or(way.entry.owner);
+        let is_same = owner == way.entry.owner;
+        if self.user != User::ROOT && !(is_same && self.user == owner) {
+            return Err(Error::NotAllowed);
+        }
+        (way.entry.owner, way.entry.rights) = (owner, rights);
+        self.put_back(&way, false)
     }
 
     pub fn make_folder(&mut self, path: &Path) -> Result<(), Error> {
@@ -708,7 +764,7 @@ impl Volume {
             Err(error) => return Err(error),
         }
         let mut way = self.find_folder(&path.parent())?;
-        let mut folder = Entry::new(Kind::Folder).with_name(path.name());
+        let mut folder = self.new_entry(Kind::Folder, path.name(), &way.entry)?;
         folder.changed = now();
         self.add_entry(&mut way, folder)?;
         self.put_back(&way, true)
@@ -727,6 +783,9 @@ impl Volume {
             return Err(Error::BadName);
         }
         let entry = way.entry;
+        let folder = self.find(&path.parent())?.entry;
+        self.check_changed(&folder)?;
+        self.check_changed(&entry)?;
         if entry.is_folder() && self.next_entry(&entry, 0)?.is_some() {
             return Err(Error::NotEmpty);
         }
@@ -755,6 +814,10 @@ impl Volume {
             Err(error) => return Err(error),
         }
         let parent = self.find_folder(&to.parent())?;
+        let old_parent = self.find(&from.parent())?.entry;
+        for changed in [&old_parent, &entry, &parent.entry] {
+            self.check_changed(changed)?;
+        }
         if parent.is_inside(&source) {
             return Err(Error::BadName);
         }
@@ -802,7 +865,5 @@ fn usable_blocks(storage: &Storage) -> u32 {
 }
 
 fn now() -> u64 {
-    firmware::time()
-        .and_then(|time| time.seconds())
-        .unwrap_or(0)
+    clock::seconds().unwrap_or(0)
 }

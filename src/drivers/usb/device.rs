@@ -6,8 +6,9 @@ use super::controller::{
 };
 use super::description::{BULK, Endpoint, INTERRUPT, Interface, interfaces};
 use super::keys::KeyState;
-use super::{hid, network, storage};
+use super::{network, storage};
 use crate::cpu::timer;
+use crate::drivers::hid::mouse::Layout;
 use crate::drivers::pci::SharedPage;
 use crate::process::task;
 
@@ -81,7 +82,7 @@ pub struct Pipe {
 /// What a device can do. Some of them have several of these.
 pub enum Function {
     Keyboard { input: u8, keys: KeyState },
-    Mouse { input: u8, layout: hid::Layout },
+    Mouse { input: u8, layout: Layout },
     Drive(storage::Drive),
     Network(network::Adapter),
 }
@@ -525,7 +526,7 @@ impl Controller {
 
         let (Some(endpoint), Some(size)) = (
             interface.endpoint(INTERRUPT, true),
-            hid::description_size(interface),
+            interface.report_description_size(),
         ) else {
             return Err(Failure::Nonsense);
         };
@@ -546,7 +547,7 @@ impl Controller {
             let mut description = [0; 1024];
             let description = &mut description[..size];
             self.device(number)?.buffer.copy_to(description);
-            layout = hid::Layout::new(description);
+            layout = Layout::new(description);
         }
         let is_simple = interface.class == SIMPLE_MOUSE;
         if is_simple {
@@ -555,7 +556,7 @@ impl Controller {
             let request = [0x21, 0x0B, detailed, 0, interface.number, 0, 0, 0];
             let _ = self.request(number, request);
         }
-        let Some(layout) = layout.or(is_simple.then_some(hid::Layout::SIMPLE_MOUSE)) else {
+        let Some(layout) = layout.or(is_simple.then_some(Layout::SIMPLE_MOUSE)) else {
             return Ok(()); // it is something else
         };
         let _ = self.request(number, [0x21, 0x0A, 0, 0, interface.number, 0, 0, 0]);

@@ -1,9 +1,11 @@
 //! Disks, and the partition on them that unoFS keeps files on.
 //!
 //! Disks can hold other systems and people's files, so the kernel only ever
-//! writes to a partition that is marked as its own.
+//! writes to a partition that is marked as its own. The exception are files on
+//! USB sticks and SD cards, see `parts`.
 
 mod nvme;
+pub mod parts;
 mod sata;
 mod sd;
 mod usb;
@@ -21,7 +23,7 @@ const MAX_DISKS: usize = 8;
 
 /// The type of a partition for unoKernel, as it is on the disk. Written the
 /// usual way it is 756E6F4B-6572-4E65-AC2D-73746F726167.
-const PARTITION_TYPE: [u8; 16] = *b"KonureeN\xAC-storag";
+pub const PARTITION_TYPE: [u8; 16] = *b"KonureeN\xAC-storag";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Direction {
@@ -121,7 +123,10 @@ impl Disks {
     fn add(&mut self, disk: Result<Disk, &'static str>) {
         let place = self.list.iter_mut().find(|place| place.is_none());
         match (disk, place) {
-            (Ok(disk), Some(place)) => *place = Some(disk),
+            (Ok(disk), Some(place)) => {
+                *place = Some(disk);
+                parts::CHANGES.fetch_add(1, Ordering::Relaxed);
+            }
             (Ok(_), None) => println!("disk: left out, because there are too many"),
             (Err(problem), _) => println!("disk: not usable, {problem}"),
         }
@@ -253,27 +258,28 @@ pub unsafe fn init() {
     }
 }
 
-fn u32_at(data: &[u8], offset: usize) -> u32 {
+pub fn u32_at(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().expect("four bytes"))
 }
 
-fn u64_at(data: &[u8], offset: usize) -> u64 {
+pub fn u64_at(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().expect("eight bytes"))
 }
 
 /// The parts of a partition table's header that say where the rest is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TableHeader {
-    first_usable: u64,
-    last_usable: u64,
-    entries: u64,
-    entry_count: usize,
-    entry_size: usize,
-    entries_checksum: u32,
+pub struct TableHeader {
+    pub first_usable: u64,
+    pub last_usable: u64,
+    pub entries: u64,
+    pub entry_count: usize,
+    pub entry_size: usize,
+    pub entries_checksum: u32,
 }
 
-/// Checks the header of a GUID partition table, which is in the second sector.
-fn parse_header(sector: &[u8], sectors: u64) -> Option<TableHeader> {
+/// Checks the header of a GUID partition table. `own` is the sector that it is
+/// in: the second one of the disk, or the last one for the copy.
+pub fn parse_header(sector: &[u8], own: u64, sectors: u64) -> Option<TableHeader> {
     const SIZE: usize = 92;
     let size = u32_at(sector, 12) as usize;
     if &sector[..8] != b"EFI PART" || !(SIZE..=512).contains(&size) {
@@ -282,7 +288,7 @@ fn parse_header(sector: &[u8], sectors: u64) -> Option<TableHeader> {
     let mut copy = [0; 512];
     copy.copy_from_slice(&sector[..512]);
     copy[16..20].fill(0); // the checksum does not cover itself
-    if checksum(&copy[..size]) != u32_at(sector, 16) || u64_at(sector, 24) != 1 {
+    if checksum(&copy[..size]) != u32_at(sector, 16) || u64_at(sector, 24) != own {
         return None;
     }
     let header = TableHeader {
@@ -320,7 +326,7 @@ fn find_storage(number: usize, disk: &mut Disk) -> Option<Storage> {
     let mut buffer = [0; BLOCK_SIZE];
     let sector_size = disk.properties.sector_size;
     disk.read(1, &mut buffer[..sector_size]).ok()?;
-    let header = parse_header(&buffer, disk.properties.sectors)?;
+    let header = parse_header(&buffer, 1, disk.properties.sectors)?;
 
     let size = header.entry_count * header.entry_size;
     let (mut sum, mut partition) = (Checksum::new(), None);
@@ -489,12 +495,15 @@ fn test_damaged_table() {
     let mut sector = [0; BLOCK_SIZE];
     assert_eq!(disk.read(1, &mut sector[..512]), Ok(()));
     let sectors = disk.properties.sectors;
-    assert!(parse_header(&sector, sectors).is_some());
-    assert!(parse_header(&sector, 100).is_none(), "bigger than the disk");
+    assert!(parse_header(&sector, 1, sectors).is_some());
+    assert!(
+        parse_header(&sector, 1, 100).is_none(),
+        "bigger than the disk"
+    );
     // The checksum notices any change to the header.
     for offset in 0..92 {
         sector[offset] ^= 0x10;
-        assert!(parse_header(&sector, sectors).is_none(), "byte {offset}");
+        assert!(parse_header(&sector, 1, sectors).is_none(), "byte {offset}");
         sector[offset] ^= 0x10;
     }
 

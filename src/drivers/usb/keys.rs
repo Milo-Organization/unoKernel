@@ -23,16 +23,16 @@ const PREFIXED: u8 = 0x80;
 const RELEASED: u8 = 0x80;
 
 /// Control, Shift, Alt and the logo key, first on the left and then on the
-/// right. The kernel has no use for the logo.
+/// right.
 const MODIFIERS: [u8; 8] = [
     0x1D,
     0x2A,
     0x38,
-    0,
+    0x5B | PREFIXED,
     0x1D | PREFIXED,
     0x36,
     0x38 | PREFIXED,
-    0,
+    0x5C | PREFIXED,
 ];
 
 /// The number of the first key in `CODES`. Lower ones stand for errors.
@@ -112,19 +112,19 @@ const CODES: [u8; 97] = [
     0x57,
     0x58, //
     // Print Screen, Scroll Lock, Pause, and the block around the arrows
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0, //
+    0x37 | PREFIXED,
+    0x46,
+    0, // Pause has a code like no other key, which nothing here needs.
+    0x52 | PREFIXED,
+    0x47 | PREFIXED,
+    0x49 | PREFIXED,
+    0x53 | PREFIXED,
+    0x4F | PREFIXED,
+    0x51 | PREFIXED,
+    0x4D | PREFIXED,
+    0x4B | PREFIXED,
+    0x50 | PREFIXED,
+    0x48 | PREFIXED, //
     // The number pad: Num Lock / * - + Enter, 1 to 9, 0 and .
     0x45,
     0x35 | PREFIXED,
@@ -158,6 +158,12 @@ fn send(code: u8, pressed: bool, output: &mut impl FnMut(u8)) {
 }
 
 fn code_of(key: u8) -> u8 {
+    match key {
+        // Two keys that only keyboards from Brazil have.
+        0x85 => return 0x7E,
+        0x87 => return 0x73,
+        _ => {}
+    }
     let index = key.checked_sub(FIRST_KEY).map(usize::from);
     index.and_then(|i| CODES.get(i)).copied().unwrap_or(0)
 }
@@ -240,6 +246,8 @@ pub fn self_test() {
         &[0xAA, 0xE0, 0x38, 0xB0, 0x82, 0xE0, 0x1C],
     );
     check([0; 8], &[0xE0, 0xB8, 0xE0, 0x9C]);
-    check([0, 0, 0x4F, 0xFF, 0x03, 0x64, 0, 0], &[0x56]);
-    check([0; 8], &[0xD6]);
+    check([0, 0, 0x4F, 0xFF, 0x03, 0x64, 0, 0], &[0xE0, 0x4D, 0x56]);
+    check([0; 8], &[0xE0, 0xCD, 0xD6]);
+    check([0x88, 0, 0, 0, 0, 0, 0, 0], &[0xE0, 0x5B, 0xE0, 0x5C]);
+    check([0; 8], &[0xE0, 0xDB, 0xE0, 0xDC]);
 }

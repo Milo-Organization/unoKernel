@@ -36,9 +36,13 @@ pub struct Processor {
     /// Is it asleep, or about to be?
     idle: AtomicBool,
     running: AtomicBool,
+    /// It still has to forget pages that are gone.
+    has_old_pages: AtomicBool,
     /// The number that interrupts for it have to go to.
     id: AtomicU32,
     pub ticks: AtomicU64,
+    /// Its timer is slow, because the device rests.
+    pub is_slow: AtomicBool,
 }
 
 // `system_call_entry` uses these numbers.
@@ -55,8 +59,10 @@ static PROCESSORS: [Processor; MAX_PROCESSORS] = [const {
         idle_stack: AtomicU64::new(0),
         idle: AtomicBool::new(false),
         running: AtomicBool::new(false),
+        has_old_pages: AtomicBool::new(false),
         id: AtomicU32::new(0),
         ticks: AtomicU64::new(0),
+        is_slow: AtomicBool::new(false),
     }
 }; MAX_PROCESSORS];
 
@@ -151,6 +157,37 @@ pub fn wake_one() {
             return;
         }
     }
+}
+
+/// Makes other processors forget what they know about pages of programs, if they
+/// run a task that is in a place for which `uses` is true. Returns when they have
+/// done that.
+pub fn forget_pages(uses: impl Fn(usize) -> bool) {
+    let me = index();
+    let others = || {
+        let all = PROCESSORS.iter().enumerate();
+        all.filter(|&(i, processor)| i != me && processor.running.load(Ordering::Relaxed))
+            .map(|(_, processor)| processor)
+    };
+    for processor in others() {
+        if uses(processor.task.load(Ordering::Relaxed)) {
+            processor.has_old_pages.store(true, Ordering::SeqCst);
+            // SAFETY: the processor is running, so all of this is set up.
+            unsafe { interrupts::send(processor.id.load(Ordering::Relaxed), Interrupt::Forget) };
+        }
+    }
+    // None of them runs the kernel, so they all accept interrupts.
+    for processor in others() {
+        while processor.has_old_pages.load(Ordering::SeqCst) {
+            hint::spin_loop();
+        }
+    }
+}
+
+/// Called by the interrupt handler that `forget_pages` causes to run.
+pub fn on_forget() {
+    paging::forget_pages();
+    this().has_old_pages.store(false, Ordering::SeqCst);
 }
 
 /// Stops all others, wherever they are. They cannot be started again.
