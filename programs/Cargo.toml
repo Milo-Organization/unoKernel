@@ -1,7 +1,7 @@
 # The library that programs for unoKernel use, and a few programs.
 [package]
 name = "uno"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Lets programs talk to unoKernel"
 license = "Apache-2.0"
