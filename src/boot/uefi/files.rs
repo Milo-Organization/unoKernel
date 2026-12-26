@@ -167,11 +167,14 @@ pub struct Files {
     pub autostart: &'static [u8],
     /// The picture in `logo.png`, which replaces the logo of the kernel.
     pub logo: Option<&'static [u8]>,
+    /// The letters of many languages, for programs.
+    pub letters: Option<&'static [u8]>,
     /// What an Intel AX200 runs itself. It comes from Intel, not from us.
     pub wifi_firmware: Option<&'static [u8]>,
 }
 
-/// Where that is, the way the firmware writes it.
+/// Where these two are, the way the firmware writes it.
+const LETTERS: &str = "fonts\\letters.bin";
 const WIFI_FIRMWARE: &str = "firmware\\iwlwifi-cc-a0-77.ucode";
 
 /// Loads everything that is there. Nothing has to be.
@@ -218,6 +221,7 @@ pub unsafe fn load(boot: &BootServices, image: Handle) -> Files {
             .and_then(|file| load_text(boot, &file))
             .unwrap_or(&[]),
         logo: load_named("logo.png"),
+        letters: load_named(LETTERS),
         wifi_firmware: load_named(WIFI_FIRMWARE),
     }
 }
@@ -346,7 +350,7 @@ fn allocate(boot: &BootServices, size: usize) -> Option<&'static mut [u8]> {
     }
     // SAFETY: the memory is ours from now on, and big enough.
     unsafe {
-        ptr::write_bytes(address as *mut u8, 0, size);
+        ptr::write_bytes(address as *mut u8, 0, pages * FRAME_SIZE as usize);
         Some(slice::from_raw_parts_mut(address as *mut u8, size))
     }
 }

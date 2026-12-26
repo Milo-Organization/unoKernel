@@ -4,7 +4,7 @@
 
 use super::{MAX_WANTED, Name, Wanted};
 use crate::abi::Error;
-use crate::unofs::{self, Path};
+use crate::storage::unofs::{self, Path};
 
 const FILE: &str = "/wifi.txt";
 const KEY_LENGTH: usize = 64;

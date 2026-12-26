@@ -6,9 +6,9 @@
 //! that it cannot send others. Root may do everything, as always.
 
 use crate::abi::{Error, LimitInfo, MAX_PATH, limits};
-use crate::files;
 use crate::process::{program, task};
-use crate::unofs::{self, Path, is_same_name};
+use crate::storage::files;
+use crate::storage::unofs::{self, Path, is_same_name};
 use crate::users::User;
 use crate::util::sync::SpinLock;
 use core::fmt::Write;

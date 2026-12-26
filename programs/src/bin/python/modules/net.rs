@@ -1,11 +1,11 @@
 //! Connections to other devices. `socket` and `urllib` use this.
 
-use super::super::files::system_error;
-use super::super::machine::Machine;
-use super::super::types::Entry;
-use super::super::types::bytes::bytes_of;
-use super::super::value::*;
+use super::files::system_error;
 use super::text;
+use crate::running::machine::Machine;
+use crate::values::types::Entry;
+use crate::values::types::bytes::bytes_of;
+use crate::values::value::{Outcome, Value};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::vec;

@@ -1,11 +1,11 @@
 //! The modules `sys` and `io`.
 
-use super::super::files::{FileKind, OpenFile};
-use super::super::machine::Machine;
-use super::super::types::Entry;
-use super::super::types::bytes::bytes_of;
-use super::super::value::*;
+use super::files::{FileKind, OpenFile};
 use super::text;
+use crate::running::machine::Machine;
+use crate::values::types::Entry;
+use crate::values::types::bytes::bytes_of;
+use crate::values::value::{Given, Module, Outcome, Value};
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -111,7 +111,7 @@ pub fn fill(machine: &Machine, module: &Rc<Module>) -> Outcome<()> {
         "<built-in sys>",
         &module.fields,
         None,
-        super::super::compile::Mode::Module,
+        crate::reading::compile::Mode::Module,
     )?;
     Ok(())
 }
@@ -144,7 +144,7 @@ pub fn fill_io(machine: &Machine, module: &Rc<Module>) {
     let functions: &[Entry] = &[
         ("StringIO", string_file),
         ("BytesIO", bytes_file),
-        ("open", super::super::files::open),
+        ("open", super::files::open),
     ];
     super::add(machine, module, functions);
     let mut fields = module.fields.borrow_mut();

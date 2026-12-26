@@ -1,9 +1,9 @@
 //! Checksums, and numbers as bytes.
 
-use super::super::types::Entry;
-use super::super::types::bytes::bytes_of;
-use super::super::value::*;
 use super::text;
+use crate::values::types::Entry;
+use crate::values::types::bytes::bytes_of;
+use crate::values::value::Value;
 use alloc::format;
 use alloc::vec::Vec;
 use uno::tls::hash::Kind;
@@ -34,7 +34,7 @@ fn md5(data: &[u8]) -> Vec<u8> {
         [6, 10, 15, 21],
     ];
     let parts: [u32; 64] = core::array::from_fn(|place| {
-        (super::super::floats::sin(place as f64 + 1.0).abs() * 4_294_967_296.0) as u32
+        (crate::values::floats::sin(place as f64 + 1.0).abs() * 4_294_967_296.0) as u32
     });
     let mut state = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
     for block in blocks(data, false).as_chunks::<64>().0 {
@@ -141,7 +141,7 @@ pub const FUNCTIONS: &[Entry] = &[
             }
             Value::Int(short.to_bits().into())
         } else {
-            super::super::big::Big::from_parts(false, number.to_bits().into()).into()
+            crate::values::big::Big::from_parts(false, number.to_bits().into()).into()
         })
     }),
     ("float_from_bits", |m, g| {

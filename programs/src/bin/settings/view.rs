@@ -10,6 +10,7 @@ use uno::abi::{PowerInfo, WifiInfo};
 use uno::drawing::{Area, Canvas};
 use uno::icons::Icon;
 use uno::motion::Spring;
+use uno::system::ChosenLayouts;
 use uno::text::Style;
 use uno::widgets::{Hover, NavItem, Scroll, Ui};
 
@@ -90,6 +91,7 @@ pub struct Model {
     /// The names of all keyboard layouts, and the number of the one in use.
     pub layouts: Vec<String>,
     pub layout: usize,
+    pub chosen_layouts: ChosenLayouts,
     pub clock: Option<Result<u64, String>>,
     /// How far the clock is moved, in minutes.
     pub shift: i32,
@@ -128,6 +130,9 @@ pub enum Target {
     Network(usize),
     Slider,
     Mute,
+    /// The first or the second keyboard layout, which the list then changes.
+    Slot(bool),
+    /// A row in the list of layouts.
     Layout(usize),
     /// Minus or plus for the clock, with the minutes that it adds.
     Step(i32),
@@ -160,6 +165,8 @@ pub struct View {
     pub mute: Spring,
     /// The last change of the clock or the keyboard could not be kept.
     pub is_unsaved: bool,
+    /// The list on the page for the keyboard changes the second layout.
+    pub is_second: bool,
     /// What someone typed to try the keyboard.
     pub tried: String,
     /// The path of the program that is open on its page.
@@ -184,6 +191,7 @@ impl View {
             slider: Spring::new(0, 90, 500),
             mute: Spring::new(0, 75, 420),
             is_unsaved: false,
+            is_second: false,
             tried: String::new(),
             open_program: None,
             switches: [Spring::new(0, 75, 420); SWITCHES.len()],
@@ -204,6 +212,7 @@ impl View {
         self.first = 0;
         self.is_unsaved = false;
         self.tried.clear();
+        self.is_second = false;
         self.open_program = None;
         self.asking = None;
         self.message.clear();
@@ -288,7 +297,7 @@ impl View {
                 pages::NETWORK_ROW,
                 self.model.networks.len(),
             ),
-            Page::Keyboard => (keyboard::LIST, keyboard::ROW, self.model.layouts.len()),
+            Page::Keyboard => (keyboard::LIST, keyboard::ROW, keyboard::rows(self)),
             Page::Tasks => (pages::TASK_LIST, pages::TASK_ROW, self.model.tasks.len()),
             Page::Accounts => {
                 let users = self.model.accounts.len().saturating_sub(1);
@@ -343,6 +352,11 @@ impl View {
                 .contains(x, y)
                 .then_some(Target::Mute),
             Page::Keyboard => {
+                for is_second in [false, true] {
+                    if keyboard::slot_area(window, is_second).contains(x, y) {
+                        return Some(Target::Slot(is_second));
+                    }
+                }
                 let shown = scroll.shown.min(scroll.total - scroll.first);
                 (0..shown)
                     .find(|&row| keyboard::row_area(list, row).contains(x, y))

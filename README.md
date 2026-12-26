@@ -172,7 +172,17 @@ fn main(argument: &str) {
 
 Build it with `cargo build --target x86_64-unknown-none`. To try it, put the file from `target/x86_64-unknown-none/debug` into `target/boot/debug/run/esp/programs` of the kernel and start `tools\run.ps1`.
 
-The library in [`programs/src/lib.rs`](programs/src/lib.rs) can also read keys and the mouse, wait, tell the time, start and stop other programs, use files and folders, play sound, ask for root, and talk to other devices. Programs with windows get smooth text, icons, soft shapes, colors that go together, springs for movement, and buttons, lists and other widgets, all without a heap. The desktop tells them which colors to use. With `uno::Heap`, programs can use `alloc`, and so `Vec` and `String`. For other languages, [`src/abi.rs`](src/abi.rs) describes the system calls behind it. They can still change between versions.
+The library in [`programs/src/lib.rs`](programs/src/lib.rs) can also read keys and the mouse, wait, tell the time, start and stop other programs, use files and folders, play sound, ask for root, and talk to other devices. Programs with windows get smooth text, icons, soft shapes, colors that go together, springs for movement, and buttons, lists and other widgets, all without a heap. The desktop tells them which colors to use. With `uno::Heap`, programs can use `alloc`, and so `Vec` and `String`. For programming languages other than Rust, [`shared/src/abi/`](shared/src/abi/mod.rs) describes the system calls behind it. They can still change between versions.
+
+### Letters of other languages
+
+Text in windows can be in most languages with a Latin, Greek or Cyrillic alphabet, and in Vietnamese, Chinese, Japanese, Korean, Hebrew, Arabic, Persian, Thai, Armenian and Georgian. Hebrew and Arabic go from right to left, also next to other text.
+
+The letters are in the file `fonts/letters.bin`, next to the folder `programs`. `tools\run.ps1`, the release and the installer put it there. Without it, everything still works, but shows boxes instead of these letters.
+
+- Indian and some other scripts are missing, and so are colored emoji.
+- Chinese characters always have the shapes that are usual in China, also in Japanese text.
+- The screen of the kernel itself, without a desktop, only knows western European letters.
 
 ### Python
 
@@ -279,12 +289,16 @@ Each of these is for a standard that devices from many makers follow, so it is n
 | --- | --- | --- |
 | Drives | NVMe, SATA (AHCI), SD cards (SDHCI), USB drives | RAID |
 | USB | xHCI controllers, which most PCs since about 2015 have, and hubs | Older controllers |
-| Keyboards and mice | USB and PS/2, with 15 keyboard layouts | Layouts with other alphabets, or with letters that western Europe does not use |
+| Keyboards and mice | USB and PS/2, with 44 keyboard layouts | Writing Chinese, Japanese, Korean and Vietnamese, which needs more than a layout |
 | Touchpads | Precision touchpads on I2C in laptops with AMD processors, and any that look like a PS/2 mouse. Only tested with a simulated one | The same on I2C in laptops with Intel processors |
 | Sound | Intel HD Audio, which most PCs have | USB and Bluetooth sound, microphones |
 | Networks | USB adapters that follow the CDC Ethernet standard | |
 
-Keyboards do not say what is printed on them. The page "Keyboard" in the settings program has 15 layouts, for American, British, Danish, French, German, Italian, Norwegian, Portuguese, Spanish, Swedish and other keyboards. The kernel remembers the choice in `/keyboard.txt` on its partition. The prompt of the kernel itself only takes ASCII characters, but windows show the others too.
+Keyboards do not say what is printed on them. The page "Keyboard" in the settings program has 44 layouts, for most of Europe and America, and for Arabic, Armenian, Georgian, Greek, Hebrew, Kazakh, Persian and Thai. Someone can choose two of them, and Windows+Space goes from one to the other. The kernel remembers the choice in `/keyboard.txt` on its partition.
+
+- If neither of the two has Latin letters, English (US) takes part as well, because commands and many passwords need them. After a start, the first layout with Latin letters is the one that counts.
+- Shortcuts are the same on all layouts. Ctrl+C is the key where C is on the layout with Latin letters.
+- The prompt of the kernel itself only takes ASCII characters, but windows show the others too.
 
 While someone types, and for half a second after that, a short touch of the touchpad is not a click.
 
@@ -330,19 +344,18 @@ Programs run on all threads at the same time. The kernel itself runs on one at a
 | Path | What it does |
 | --- | --- |
 | `src/main.rs` | Startup, self tests and the panic handler |
-| `src/shell.rs` | The prompt and its commands |
-| `src/abi.rs` | What programs can ask the kernel to do |
+| `src/shell/` | The prompt and its commands |
 | `src/boot/` | Starts from the firmware, takes over from it, and reads what it says about the hardware |
 | `src/cpu/` | All processors, page tables, segments, exceptions, interrupts, the timer and I/O ports |
 | `src/memory/` | Hands out physical memory |
 | `src/process/` | Loads programs, lets them take turns, and answers their system calls |
 | `src/console/` | The logo and text on the screen, `print!` and `println!` |
 | `src/input/` | Turns what all keyboards and mice send into keys and movements |
-| `src/unofs/` | The file system |
 | `src/users/` | Users, passwords, sudo, and who may ask for them |
-| `src/fat/` | FAT and exFAT, for USB sticks and SD cards |
-| `src/files.rs` | Decides which of the two a path leads to |
-| `src/install/` | Puts the kernel on a built-in disk |
+| `src/storage/files.rs` | Files and folders, on the disk and on USB sticks |
+| `src/storage/unofs/` | The file system |
+| `src/storage/fat/` | FAT and exFAT, for USB sticks and SD cards |
+| `src/storage/install/` | Puts the kernel on a built-in disk |
 | `src/network/` | Addresses, names, ping and connections |
 | `src/network/wifi/` | The part of Wi-Fi that does not depend on the card |
 | `src/drivers/network/ax200/` | The driver for the Intel AX200 Wi-Fi card |
@@ -351,7 +364,9 @@ Programs run on all threads at the same time. The kernel itself runs on one at a
 | `src/drivers/usb/` | USB controllers, hubs, keyboards, mice, drives and network adapters |
 | `src/drivers/sound/` | Mixes sound, and plays it with HD Audio |
 | `src/drivers/network/` | Network cards |
-| `src/util/` | Locks, checksums, encryption, short texts and PNG pictures |
+| `src/util/` | Locks and short texts |
+| `shared/src/abi/` | What programs can ask the kernel to do |
+| `shared/src/` | What the kernel and programs both use: checksums, encryption, the calendar and PNG pictures |
 | `assets/` | The logo, and pictures for the self tests |
 | `programs/` | The library for programs, and the programs themselves |
 | `programs/src/bin/python/` | Python, with the modules that are written in Python in `library/` |
@@ -360,7 +375,7 @@ Programs run on all threads at the same time. The kernel itself runs on one at a
 
 ## Making a release
 
-1. Set the new version in `Cargo.toml` and `programs/Cargo.toml`, and build both once so that each `Cargo.lock` follows.
+1. Set the new version in `Cargo.toml`, `programs/Cargo.toml` and `shared/Cargo.toml`, and build the first two once so that each `Cargo.lock` follows.
 2. Write the notes in `releases/<version>/notes.md`. Any other file in that folder is attached to the release.
 3. Commit with a line like this in the commit message, and push to `main`:
 

@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use core::ops::RangeInclusive;
-use lines::Lines;
+use lines::{Lines, REST};
 use uno::channels::Channel;
 use uno::drawing::{Area, Canvas};
 use uno::screen::{KeyEvent, Wait};
@@ -232,7 +232,7 @@ impl Terminal {
                     let rows = rows.get(*marked.start()..rows.len().min(marked.end() + 1));
                     let mut text = String::new();
                     for row in rows.unwrap_or(&[]) {
-                        text.extend(row.iter());
+                        text.extend(row.iter().filter(|&&character| character != REST));
                         text.push('\n');
                     }
                     self.window.copy(&text)?;

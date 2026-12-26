@@ -7,22 +7,22 @@
 #![no_std]
 #![no_main]
 
-mod abi;
+use crate::storage::fat;
+use crate::storage::files;
+use crate::storage::install;
+use crate::storage::unofs;
 mod boot;
 mod clock;
 mod console;
 mod cpu;
 mod drivers;
-mod fat;
-mod files;
 mod input;
-mod install;
 mod memory;
 mod network;
 mod power;
 mod process;
 mod shell;
-mod unofs;
+mod storage;
 mod users;
 mod util;
 
@@ -32,7 +32,8 @@ use core::panic::PanicInfo;
 use drivers::{disk, hid, i2c, ps2, serial, sound, usb};
 use input::{keyboard, mouse, touchpad};
 use memory::frames;
-use process::{program, task};
+use process::{letters, program, task};
+use uno_shared::abi;
 use util::sync::{BootCell, SpinLock};
 use util::{checksum, random};
 
@@ -93,6 +94,7 @@ extern "sysv64" fn kernel_main() -> ! {
     unsafe {
         firmware::init(info.runtime_services);
         program::init(info.files.programs);
+        letters::init(info.files.letters);
         install::init(info.files);
     }
 
@@ -188,7 +190,7 @@ unsafe fn start_devices(
             disk::init();
             unofs::init();
             clock::init();
-            keyboard::init_layout();
+            keyboard::init_layouts();
             sound::init();
             network::init(info.files.wifi_firmware);
             power::init(hardware);

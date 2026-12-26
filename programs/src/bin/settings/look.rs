@@ -38,6 +38,7 @@ pub fn look_around(page: Page) -> Model {
                 .map(|name| name.as_str().to_string())
                 .collect();
             model.layout = system::layout().unwrap_or(0);
+            model.chosen_layouts = system::chosen_layouts().unwrap_or_default();
         }
         Page::Clock => {
             // Only whole minutes, so that it does not change all the time.

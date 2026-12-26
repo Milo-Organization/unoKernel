@@ -192,6 +192,17 @@ impl Output {
     }
 }
 
+/// How many samples from this task are not played yet.
+pub fn waiting() -> Result<u64, Error> {
+    let task = task::current_thread_id();
+    let mut output = lock_output();
+    let output = output.as_mut().ok_or(Error::NoDevice)?;
+    output.update();
+    let mut players = output.players.iter().flatten();
+    let own = players.find(|player| player.task == task && output.is_running);
+    Ok(own.map_or(0, |player| player.end.saturating_sub(output.played)))
+}
+
 fn mix(mixed: Sample, new: Sample, volume: u8) -> Sample {
     core::array::from_fn(|side| {
         let new = i32::from(new[side]) * i32::from(volume) / i32::from(MAX_VOLUME);
@@ -200,10 +211,10 @@ fn mix(mixed: Sample, new: Sample, volume: u8) -> Sample {
     })
 }
 
-/// Plays samples after everything else from the same task. Waits until there was
+/// Plays samples after everything else from the same thread. Waits until there was
 /// room for all of them, which is a while before they can be heard.
 pub fn play(samples: &[Sample]) -> Result<(), Error> {
-    let task = task::current_id();
+    let task = task::current_thread_id();
     let mut rest = samples;
     while !rest.is_empty() {
         let count = {

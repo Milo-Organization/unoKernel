@@ -71,6 +71,8 @@ pub fn in_background() {
     is_refused(system::rest());
     if u64::from(users::who().user) == NOBODY {
         is_refused(system::set_layout(0));
+        is_refused(system::choose_layouts(0, None));
+        is_refused(system::use_layout(None));
         is_refused(system::set_clock_shift(5));
         is_refused(system::wifi::leave());
         is_refused(system::wifi::forget(b"x"));

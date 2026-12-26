@@ -1,8 +1,8 @@
 //! The clock. The rest of `time` and `datetime` is written in Python.
 
-use super::super::machine::Machine;
-use super::super::types::Entry;
-use super::super::value::*;
+use crate::running::machine::Machine;
+use crate::values::types::Entry;
+use crate::values::value::Value;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// When this program looked at the clock first, in milliseconds: what the clock said,

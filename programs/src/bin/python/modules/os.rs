@@ -1,10 +1,10 @@
 //! Files, folders and programs. The rest of `os` is written in Python.
 
-use super::super::files::{path_of, system_error};
-use super::super::machine::Machine;
-use super::super::types::Entry;
-use super::super::value::*;
+use super::files::{path_of, system_error};
 use super::text;
+use crate::running::machine::Machine;
+use crate::values::types::Entry;
+use crate::values::value::{Given, Outcome, Value};
 use alloc::vec;
 use alloc::vec::Vec;
 use uno::files::{self, FileInfo, MAX_PATH};

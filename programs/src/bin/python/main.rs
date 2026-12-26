@@ -9,39 +9,22 @@
 
 extern crate alloc;
 
-mod attributes;
-mod big;
-mod builtins;
-mod call;
-mod code;
-mod compile;
-mod console;
-mod dict;
-mod files;
-mod floats;
-mod format;
-mod import;
-mod machine;
+use crate::modules::files;
+use crate::running::builtins;
+use crate::running::machine;
+use crate::terminal::prompt;
 mod modules;
-mod operate;
-mod parse;
-mod prompt;
-mod run;
-mod scopes;
-mod sequence;
-mod show;
-mod text;
-mod tokens;
-mod tree;
-mod types;
-mod value;
+mod reading;
+mod running;
+mod terminal;
+mod values;
 
+use crate::reading::compile::Mode;
+use crate::running::machine::Machine;
+use crate::values::value::{Given, Module, Value};
 use alloc::string::String;
 use alloc::vec::Vec;
-use compile::Mode;
-use machine::Machine;
 use uno::println;
-use value::*;
 
 #[global_allocator]
 static HEAP: uno::Heap = uno::Heap::new();

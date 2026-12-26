@@ -3,9 +3,10 @@
 
 use super::Settings;
 use super::clock::MOST_SHIFT;
-use super::keyboard::MOST_TRIED;
+use super::keyboard::{self, MOST_TRIED};
 use super::view::Target;
 use uno::screen::KeyEvent;
+use uno::system::ChosenLayouts;
 use uno::{keys, system};
 
 /// How long a button is held before it repeats, and how often it does then, in
@@ -20,8 +21,28 @@ impl Settings {
         self.set_shift(shift.clamp(-MOST_SHIFT, MOST_SHIFT));
     }
 
-    pub(super) fn set_layout(&mut self, number: usize) {
-        self.view.is_unsaved = system::set_layout(number).is_err();
+    /// The list changes the first or the second layout from now on. It starts near
+    /// the one that is chosen.
+    pub(super) fn open_slot(&mut self, is_second: bool) {
+        self.view.is_second = is_second;
+        self.view.first = keyboard::chosen_row(&self.view).saturating_sub(2);
+        self.is_dirty = true;
+    }
+
+    pub(super) fn choose_layout(&mut self, row: usize) {
+        let ChosenLayouts { first, second, .. } = self.view.model.chosen_layouts;
+        let number = keyboard::layout_in(&self.view, row);
+        let (first, second) = match (self.view.is_second, number) {
+            // One that is chosen already changes places with the other one.
+            (false, Some(number)) if second == Some(number) => (number, Some(first)),
+            (true, Some(number)) if first == number => (second.unwrap_or(first), Some(number)),
+            (false, number) => (number.unwrap_or(first), second),
+            (true, number) => (first, number),
+        };
+        let second = second.filter(|&second| second != first);
+        self.view.is_unsaved = system::choose_layouts(first, second).is_err();
+        // So that the keys can be tried at once.
+        let _ = system::use_layout(Some(number.unwrap_or(first)));
         self.view.tried.clear();
         self.refresh();
         self.is_dirty = true;
@@ -29,6 +50,9 @@ impl Settings {
 
     /// Shows what the keys type now.
     pub(super) fn try_key(&mut self, key: KeyEvent) {
+        if key.held & KeyEvent::WINDOWS != 0 {
+            return;
+        }
         let tried = &mut self.view.tried;
         if key.code == keys::BACKSPACE {
             tried.pop();

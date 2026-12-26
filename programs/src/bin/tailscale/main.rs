@@ -10,23 +10,16 @@
 
 extern crate alloc;
 
-mod control;
-mod control_stream;
-mod disco;
-mod door;
-mod filter;
-mod http;
-mod json;
-mod map;
-mod names;
-mod noise;
-mod peer;
-mod relay;
-mod saved;
-mod service;
-mod stream;
-mod ways;
-mod wireguard;
+use crate::local::names;
+use crate::local::saved;
+use crate::local::service;
+use crate::server::control_stream;
+use crate::server::http;
+use crate::server::json;
+use crate::server::map;
+use crate::tunnel::disco;
+use crate::tunnel::filter;
+use crate::tunnel::wireguard;
 
 use alloc::format;
 use alloc::string::String;
@@ -205,3 +198,7 @@ fn show_status() -> Result<(), String> {
     }
     Ok(())
 }
+
+mod local;
+mod server;
+mod tunnel;

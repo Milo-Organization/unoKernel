@@ -12,9 +12,11 @@ code of unoKernel is its own.
 
 The library for programs includes changed parts of these, which README.md in
 assets/fonts and assets/icons describes:
-- Google Sans Flex, Copyright 2015 Google LLC, and JetBrains Mono, Copyright 2020
-  The JetBrains Mono Project Authors, under the SIL Open Font License 1.1
-  (assets/fonts/OFL.txt)
+- Google Sans Flex, Copyright 2015 Google LLC, JetBrains Mono, Copyright 2020 The
+  JetBrains Mono Project Authors, and several Noto fonts, Copyright Adobe Systems
+  Incorporated, Google and The Noto Project Authors, under the SIL Open Font
+  License 1.1 (assets/fonts/OFL.txt)
+- Roboto, Copyright 2011 Google Inc., under the Apache License 2.0
 - Material Symbols Rounded by Google, under the Apache License 2.0
 
 The list of roots in programs/assets/roots.bin, which the library uses to check

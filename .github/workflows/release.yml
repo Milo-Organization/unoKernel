@@ -55,11 +55,12 @@ jobs:
           # The tests leave a test build behind, so this has to come after them.
           cargo build --release --locked
           (cd programs && cargo build --release --locked)
-          mkdir -p usb/EFI/BOOT usb/programs out/files
+          mkdir -p usb/EFI/BOOT usb/programs usb/fonts out/files
           for program in hello count note tune fetch serve prompt terminal files edit settings setup python tailscale; do
             cp "programs/target/x86_64-unknown-none/release/$program" usb/programs/
           done
           cp target/x86_64-unknown-uefi/release/unokernel.efi usb/EFI/BOOT/BOOTX64.EFI
+          cp assets/fonts/letters.bin assets/fonts/OFL.txt usb/fonts/
           cp LICENSE NOTICE usb/
           (cd usb && zip -r "../out/files/unokernel-$VERSION.zip" .)
           cp "releases/$VERSION/notes.md" out/notes.md

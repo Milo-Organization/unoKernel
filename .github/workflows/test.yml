@@ -24,6 +24,7 @@ jobs:
         run: |
           cargo fmt --check
           cargo fmt --check --manifest-path programs/Cargo.toml
+          cargo fmt --check --manifest-path shared/Cargo.toml
       - name: Check for common mistakes
         run: |
           cargo clippy -- -D warnings

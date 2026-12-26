@@ -110,7 +110,7 @@ class Font:
         if kind == 12:
             for i in range(self.u32(table + 12)):
                 start, end, glyph = struct.unpack_from(">III", self.data, table + 16 + 12 * i)
-                for code in range(start, min(end, 0xFFFF) + 1):
+                for code in range(start, end + 1):
                     mapping[code] = glyph + code - start
             return mapping
         segments = self.u16(table + 6) // 2

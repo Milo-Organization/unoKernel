@@ -1,10 +1,10 @@
 //! Random numbers, which are the same as those of Python if a program sets a seed. That
 //! needs the generator that is called "Mersenne Twister".
 
-use super::super::big::Big;
-use super::super::machine::Machine;
-use super::super::types::Entry;
-use super::super::value::*;
+use crate::running::machine::Machine;
+use crate::values::big::Big;
+use crate::values::types::Entry;
+use crate::values::value::{Outcome, Value};
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;

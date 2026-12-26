@@ -1,6 +1,6 @@
 //! Tests for the touchpad.
 
-use super::*;
+use super::{Action, Contact, LEFT, RIGHT, Touchpad};
 
 pub fn self_test() {
     use crate::util::sync::SpinLock;

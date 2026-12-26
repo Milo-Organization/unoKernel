@@ -1,5 +1,12 @@
 Copyright 2015 Google LLC. All Rights Reserved.
 Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+Noto Sans CJK, Copyright 2014, 2015 Adobe Systems Incorporated (http://www.adobe.com/)
+Noto Sans Hebrew, Copyright 2022 The Noto Project Authors (https://github.com/notofonts/hebrew)
+Noto Sans Symbols 2, Copyright 2022 The Noto Project Authors (https://github.com/notofonts/symbols)
+Noto Sans Arabic, Copyright 2015-2020 Google LLC. All Rights Reserved.
+Noto Sans Armenian, Copyright 2016 Google Inc. All Rights Reserved.
+Noto Sans Symbols, Copyright 2013 Google Inc. All Rights Reserved.
+Noto Sans Thai UI and Noto Sans Georgian, Copyright 2012 Google Inc. All Rights Reserved.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

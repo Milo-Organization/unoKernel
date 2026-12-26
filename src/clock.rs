@@ -4,7 +4,7 @@
 
 use crate::abi::{Error, MOST_CLOCK_SHIFT};
 use crate::boot::firmware::{self, Time};
-use crate::unofs::{self, Path};
+use crate::storage::unofs::{self, Path};
 use core::sync::atomic::{AtomicI32, Ordering};
 
 const FILE: &str = "/clock.txt";

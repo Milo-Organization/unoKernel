@@ -8,6 +8,9 @@ license = "Apache-2.0"
 repository = "https://github.com/Milo-Organization/unoKernel"
 publish = false
 
+[dependencies]
+uno_shared = { path = "../shared" }
+
 [profile.dev]
 opt-level = 1 # keeps the files small
 panic = "abort"

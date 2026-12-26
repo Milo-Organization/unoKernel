@@ -5,7 +5,7 @@ use super::password::Password;
 use super::{Account, Accounts, MOST, Name, User, first_accounts};
 use crate::abi::{BLOCK_SIZE, Error, MAX_ACCOUNT_NAME};
 use crate::process::task;
-use crate::unofs::{self, Path};
+use crate::storage::unofs::{self, Path};
 use crate::util::sync::{SpinGuard, SpinLock};
 use core::fmt::Write;
 

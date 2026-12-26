@@ -8,10 +8,10 @@ use crate::FRAMES;
 use crate::abi::Error;
 use crate::boot::uefi::ProgramFile;
 use crate::cpu::paging::{Access, AddressSpace, MapError, PROGRAMS};
-use crate::files;
 use crate::memory::frames::FRAME_SIZE;
 use crate::process::task::{self, Program, Root};
-use crate::unofs::{self, Path};
+use crate::storage::files;
+use crate::storage::unofs::{self, Path};
 use crate::users::sudo;
 use crate::util::sync::BootCell;
 use crate::util::text::Text;
@@ -182,6 +182,7 @@ fn load(file: File, argument: &str) -> Result<Program, Error> {
             terminal: None,
             wants_events: false,
             takes_stop: false,
+            letters: None,
             origin: None,
         }),
         Err(error) => {

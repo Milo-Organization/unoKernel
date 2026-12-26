@@ -1,6 +1,7 @@
 //! The modules that come with this. Some of them are written in Python.
 
 mod data;
+pub mod files;
 mod json;
 mod math;
 mod net;
@@ -10,9 +11,9 @@ mod re;
 mod system;
 mod time;
 
-use super::machine::Machine;
-use super::types::Entry;
-use super::value::*;
+use super::running::machine::Machine;
+use super::values::types::Entry;
+use super::values::value::{Module, Outcome, Takes, Value};
 use alloc::rc::Rc;
 use alloc::string::String;
 
@@ -156,5 +157,7 @@ fn add(machine: &Machine, module: &Module, functions: &[Entry]) {
 }
 
 fn text(machine: &Machine, value: &Value) -> Outcome<String> {
-    Ok(super::types::text::text_of(machine, value)?.as_str().into())
+    Ok(super::values::types::text::text_of(machine, value)?
+        .as_str()
+        .into())
 }

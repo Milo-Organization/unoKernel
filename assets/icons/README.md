@@ -14,4 +14,4 @@ arrow_up, arrow_down, music_note, menu, bell (all of them), do_not_disturb,
 airplane, bluetooth, headset, usb, globe, person, backspace, calculate and paw.
 
 The ones for the status of the device are bold and solid, like on a new Android
-phone. So are the signs in `programs/src/status_icons.rs`.
+phone. So are the signs in `programs/src/graphics/status_icons.rs`.

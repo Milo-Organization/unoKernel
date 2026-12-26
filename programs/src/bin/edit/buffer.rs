@@ -162,5 +162,14 @@ impl Buffer {
             .1
             .min(column)
             .max((column + 1).saturating_sub(columns));
+        // Some characters are wider than others.
+        let line = &self.lines[line];
+        let width = |first: usize| -> usize {
+            let before = line.iter().take(column).skip(first);
+            before.map(|&character| uno::text::columns(character)).sum()
+        };
+        while self.first.1 < column && width(self.first.1) >= columns {
+            self.first.1 += 1;
+        }
     }
 }

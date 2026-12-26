@@ -4,24 +4,20 @@
 //! This is TLS 1.3 (RFC 8446) and nothing older. It does not find out whether
 //! someone has taken a certificate back before its time was over.
 
-#[path = "../../../src/util/aes.rs"]
-mod aes;
 pub mod blake;
 pub mod boxes;
 mod certificate;
 pub mod cipher;
-#[expect(dead_code, reason = "the kernel needs more of it")]
-#[path = "../../../src/util/calendar.rs"]
-mod days;
 mod der;
 pub mod exchange;
 mod handshake;
-pub mod hash;
 mod modulus;
 mod signature;
 mod test;
 
 pub use test::self_test;
+pub use uno_shared::hash;
+use uno_shared::{aes, calendar as days};
 
 use crate::{Error, network};
 use cipher::{CODE_SIZE, Cipher};
@@ -286,7 +282,7 @@ impl Connection {
 
     /// For `Wait::any`, to find out when there may be more data. There can also be
     /// some here already, so ask for all of it before.
-    pub fn input(&self) -> crate::screen::Wait<'_> {
+    pub fn input(&self) -> crate::interface::screen::Wait<'_> {
         self.records.connection.input()
     }
 

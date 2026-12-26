@@ -39,6 +39,8 @@ static HEAP: uno::Heap = uno::Heap::new();
 
 /// How often to look for news, in milliseconds.
 const REFRESH: u64 = 1000;
+/// The page for the keyboard shows which layout counts, so it follows sooner.
+const REFRESH_KEYBOARD: u64 = 200;
 /// How long a frame lasts while something moves.
 const FRAME: u64 = 16;
 
@@ -79,6 +81,9 @@ fn run(argument: &str) -> Result<(), Error> {
     };
     settings.refresh();
     settings.view.follow_volume(true);
+    if page == Page::Keyboard {
+        settings.open_slot(false);
+    }
     // What gets drawn goes here first, so that the window never shows half of it.
     let mut back = Vec::new();
     let mut refreshed = uno::uptime();
@@ -92,7 +97,7 @@ fn run(argument: &str) -> Result<(), Error> {
         let mut wait = if moves {
             FRAME
         } else {
-            (refreshed + REFRESH).saturating_sub(now)
+            (refreshed + settings.pause()).saturating_sub(now)
         };
         if let Some(at) = settings.repeat(now) {
             wait = wait.min(at.saturating_sub(now));
@@ -108,7 +113,7 @@ fn run(argument: &str) -> Result<(), Error> {
             next = settings.window.next_event(0);
         }
         let now = uno::uptime();
-        if now >= refreshed + REFRESH {
+        if now >= refreshed + settings.pause() {
             settings.refresh();
             refreshed = now;
         }
@@ -122,6 +127,14 @@ fn run(argument: &str) -> Result<(), Error> {
 }
 
 impl Settings {
+    /// How long to wait before looking around again.
+    fn pause(&self) -> u64 {
+        match self.view.page {
+            Page::Keyboard => REFRESH_KEYBOARD,
+            _ => REFRESH,
+        }
+    }
+
     fn refresh(&mut self) {
         let model = look_around(self.view.page);
         if model != self.view.model {
@@ -244,7 +257,8 @@ impl Settings {
                 }
             }
             Some(Target::Mute) => self.toggle_mute(),
-            Some(Target::Layout(number)) => self.set_layout(number),
+            Some(Target::Slot(is_second)) => self.open_slot(is_second),
+            Some(Target::Layout(row)) => self.choose_layout(row),
             Some(Target::Reset) => self.set_shift(0),
             Some(Target::AddUser) => self.ask(About::NewUser, ""),
             Some(Target::Account(how, user)) => self.change_account(how, user),
@@ -306,6 +320,9 @@ impl Settings {
         self.view.model = look_around(page);
         self.view.slider = Spring::new(0, 90, 500);
         self.view.follow_volume(true);
+        if page == Page::Keyboard {
+            self.open_slot(false);
+        }
         self.is_dirty = true;
     }
 

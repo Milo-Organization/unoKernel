@@ -16,7 +16,7 @@ mod test;
 
 use crate::abi::{self, AccountInfo, Error, MAX_ACCOUNT_NAME, account, rights};
 use crate::process::task;
-use crate::unofs::{self, Path, State, is_same_name, is_valid_name};
+use crate::storage::unofs::{self, Path, State, is_same_name, is_valid_name};
 use password::Password;
 pub use saved::lock_changes;
 pub use test::self_test;

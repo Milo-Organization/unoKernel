@@ -1,0 +1,9 @@
+# What both the kernel and the library for programs need.
+[package]
+name = "uno_shared"
+version = "1.5.0"
+edition = "2024"
+description = "The parts that unoKernel and its programs share"
+license = "Apache-2.0"
+repository = "https://github.com/Milo-Organization/unoKernel"
+publish = false

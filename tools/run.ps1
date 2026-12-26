@@ -63,6 +63,9 @@ function Build-Kernel($name, $features) {
     New-Item -ItemType Directory -Force $boot | Out-Null
     Copy-Item -LiteralPath (Join-Path $root "target/x86_64-unknown-uefi/$profileName/unokernel.efi") `
         (Join-Path $boot 'BOOTX64.EFI')
+    $fonts = Join-Path $folder 'esp/fonts'
+    New-Item -ItemType Directory -Force $fonts | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root 'assets/fonts/letters.bin') $fonts
     # Programs that someone else put there stay.
     $programs = Join-Path $folder 'esp/programs'
     New-Item -ItemType Directory -Force $programs | Out-Null

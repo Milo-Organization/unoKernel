@@ -2,9 +2,9 @@
 
 use super::{read_memory, read_path, read_text, write_memory, write_struct};
 use crate::abi::{self, Error, MAX_ACCOUNT_NAME, MAX_PASSWORD, rights};
-use crate::files;
 use crate::network::tunnel::{self, Tunnel};
 use crate::process::{background, program, task};
+use crate::storage::files;
 use crate::users::{self, User, guard, limits, sudo};
 use crate::util::text::Text;
 

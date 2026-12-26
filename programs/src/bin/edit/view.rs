@@ -78,6 +78,14 @@ fn cell() -> (i32, i32) {
     (width.max(1), height)
 }
 
+/// The part of a line that is in the window.
+fn visible(line: &[char], start: usize, columns: usize) -> String {
+    let characters = line.iter().skip(start).take(columns + 1);
+    // Tabs from other systems only take one place.
+    let shown = characters.map(|&c| if c.is_control() { ' ' } else { c });
+    shown.collect()
+}
+
 impl View {
     pub fn card(window: Area) -> Area {
         Area::new(8, TOP, window.width - 16, window.height - TOP - STATUS)
@@ -112,13 +120,12 @@ impl View {
     /// The character that is closest to a point.
     pub fn place_at(&self, window: Area, x: i32, y: i32) -> Place {
         let area = self.text_area(window);
-        let (width, _) = cell();
         let first = self.buffer.first;
         let row = (y.saturating_sub(area.y) / LINE).max(0) as usize;
         let line = first.0.saturating_add(row).min(self.buffer.lines.len() - 1);
-        let column = (x.saturating_sub(area.x).saturating_add(width / 2) / width).max(0) as usize;
-        let length = self.buffer.lines[line].len();
-        (line, first.1.saturating_add(column).min(length))
+        let shown = visible(&self.buffer.lines[line], first.1, self.columns(window));
+        let column = text::place_at(Style::CODE, &shown, x.saturating_sub(area.x));
+        (line, first.1 + column)
     }
 
     pub fn scroll(&self, window: Area) -> Scroll {
@@ -234,7 +241,7 @@ impl View {
         let scheme = &ui.scheme;
         let card = Self::card(window);
         let area = self.text_area(window);
-        let (width, height) = cell();
+        let (_, height) = cell();
         let buffer = &self.buffer;
         let marked = buffer.marked();
         let columns = self.columns(window);
@@ -243,7 +250,6 @@ impl View {
         let lines = buffer.lines.iter().enumerate().skip(buffer.first.0);
         // The last one can be cut off, to show that there is more.
         let shown = (area.height / LINE).max(0) as usize + 1;
-        let mut text = String::new();
         for (number, line) in lines.take(shown) {
             let y = area.y + (number - buffer.first.0) as i32 * LINE;
             canvas.clip = inside;
@@ -260,6 +266,7 @@ impl View {
             canvas.write_faded(x, top, Style::CODE, &digits, quiet, strength);
             canvas.clip = inside.overlap(&Area::new(area.x, card.y, area.width, card.height));
             let start = buffer.first.1;
+            let text = visible(line, start, columns);
             // One further than the line, to show that its end is marked too.
             if let Some((from, to)) = marked
                 && from.0 <= number
@@ -269,22 +276,35 @@ impl View {
                 let end = if number == to.0 { to.1 } else { line.len() + 1 };
                 let first = first.max(start).min(start + columns);
                 let end = end.max(first).min(start + columns + 1);
-                let mark = Area::new(
-                    area.x + (first - start) as i32 * width,
-                    y,
-                    (end - first) as i32 * width,
-                    LINE,
-                );
-                canvas.round(mark, 4, scheme.primary_container, 256);
+                let color = scheme.primary_container;
+                let marked = first - start..end - start;
+                let mut last = Area::new(area.x, y, 0, LINE);
+                let mut mark = |left: i32, right: i32| {
+                    if last.right() == area.x + left {
+                        last.width += right - left;
+                    } else {
+                        canvas.round(last, 4, color, 256);
+                        last = Area::new(area.x + left, y, right - left, LINE);
+                    }
+                };
+                // Characters next to each other can be far apart, if some of them go
+                // from right to left.
+                text::places(Style::CODE, &text, &mut |place, left, right, _| {
+                    if marked.contains(&place) {
+                        mark(left, right);
+                    }
+                });
+                if end > line.len() {
+                    let behind = text::width(Style::CODE, &text);
+                    mark(behind, behind + cell().0);
+                }
+                canvas.round(last, 4, color, 256);
             }
-            text.clear();
-            // Tabs from other systems only take one place.
-            let visible = line.iter().skip(start).take(columns + 1);
-            text.extend(visible.map(|&c| if c.is_control() { ' ' } else { c }));
             canvas.write(area.x, top, Style::CODE, &text, scheme.on_surface);
             if is_current && buffer.cursor.1 >= start {
-                let column = (buffer.cursor.1 - start).min(columns + 1) as i32;
-                let cursor = Area::new(area.x + column * width - 1, y + 1, 2, LINE - 2);
+                let place = buffer.cursor.1.min(start + columns + 1);
+                let x = area.x + text::cursor(Style::CODE, &text, place - start) - 1;
+                let cursor = Area::new(x, y + 1, 2, LINE - 2);
                 canvas.clip = inside;
                 canvas.round(cursor, 1, scheme.primary, 256);
             }

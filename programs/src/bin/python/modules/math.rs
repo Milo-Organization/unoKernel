@@ -1,13 +1,13 @@
 //! The module `math`.
 
-use super::super::big::Big;
-use super::super::builtins::floats_of;
-use super::super::floats;
-use super::super::machine::Machine;
-use super::super::operate::Number;
-use super::super::tree::Binary;
-use super::super::types::Entry;
-use super::super::value::*;
+use crate::reading::tree::Binary;
+use crate::running::builtins::floats_of;
+use crate::running::machine::Machine;
+use crate::running::operate::Number;
+use crate::values::big::Big;
+use crate::values::floats;
+use crate::values::types::Entry;
+use crate::values::value::{Given, Module, Outcome, Value};
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;

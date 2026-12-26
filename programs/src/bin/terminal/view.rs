@@ -1,7 +1,7 @@
 //! What the window of the terminal looks like. Only rows that changed get drawn
 //! again, because it scrolls a lot.
 
-use super::lines::Lines;
+use super::lines::{Lines, REST};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
@@ -133,10 +133,12 @@ fn draw_row(canvas: &mut Canvas, ui: &Ui, area: Area, row: &Row) {
             canvas.fill(Area::new(x, area.y + top, width, bottom - top), color);
         }
     }
-    let text = row.text.replace(BLOCKS, " ");
-    canvas.write(PADDING, area.y, Style::CODE, &text, color);
+    let shown = row.text.replace(REST, "").replace(BLOCKS, " ");
+    canvas.write(PADDING, area.y, Style::CODE, &shown, color);
     if let Some(column) = row.cursor {
-        let x = PADDING + column as i32 * width;
+        // Some characters take more room than others.
+        let before = row.text.chars().take(column).filter(|&c| c != REST);
+        let x = PADDING + text::cursor(Style::CODE, &shown, before.count());
         let cursor = Area::new(x, area.y + 1, 2, height - 2);
         canvas.round(cursor, 1, scheme.primary, 256);
     }

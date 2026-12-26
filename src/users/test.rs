@@ -1,6 +1,9 @@
 //! Tests with programs that try to get more than they may have.
 
-use super::*;
+use super::{
+    Error, Path, User, account, change, init, limits, needs_password, only_user, password, rights,
+    saved, sudo, task, unofs,
+};
 use crate::abi::Ending;
 use crate::process::program;
 

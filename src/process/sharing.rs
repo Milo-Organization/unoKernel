@@ -3,7 +3,7 @@
 
 use crate::FRAMES;
 use crate::abi::Error;
-use crate::cpu::paging::MapError;
+use crate::cpu::paging::{Access, MapError};
 use crate::memory::frames::{FRAME_SIZE, Frame};
 use crate::process::{program, task};
 use crate::util::random;
@@ -178,9 +178,8 @@ fn attach_piece(place: usize, piece: Piece) -> Result<u64, Error> {
     task::with_program(|program| {
         for index in 0..piece.pages {
             let page = address + index * FRAME_SIZE;
-            let result = program
-                .space
-                .lend_page(page, piece.page(index), &mut FRAMES.lock());
+            let (space, access) = (&mut program.space, Access::ReadWrite);
+            let result = space.lend_page(page, piece.page(index), access, &mut FRAMES.lock());
             if let Err(error) = result {
                 // No thread knows the address yet, so nobody has used these.
                 for index in 0..index {

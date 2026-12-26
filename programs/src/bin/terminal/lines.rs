@@ -3,10 +3,12 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use uno::keys;
+use uno::{keys, text};
 
 /// How many lines to remember.
 const MAX_LINES: usize = 3000;
+/// What comes after a character that is as wide as two.
+pub const REST: char = '\0';
 /// A line without an end should not use up all memory.
 const LONGEST_LINE: usize = 4096;
 
@@ -63,7 +65,11 @@ impl Lines {
         };
         match character {
             '\n' => self.lines.push_back(Vec::new()),
-            '\u{8}' => _ = line.pop(),
+            '\u{8}' => {
+                if line.pop() == Some(REST) {
+                    line.pop();
+                }
+            }
             '\r' => line.clear(),
             '\t' => line.resize((line.len() / 8 + 1) * 8, ' '),
             '\u{C}' => {
@@ -73,6 +79,9 @@ impl Lines {
             _ if character.is_control() => {}
             _ => {
                 line.push(character);
+                if text::columns(character) == 2 {
+                    line.push(REST);
+                }
                 if line.len() >= LONGEST_LINE {
                     self.lines.push_back(Vec::new());
                 }

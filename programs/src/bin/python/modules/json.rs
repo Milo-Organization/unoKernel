@@ -1,10 +1,10 @@
 //! Reads and writes JSON.
 
-use super::super::dict::Dict;
-use super::super::machine::Machine;
-use super::super::types::Entry;
-use super::super::value::*;
 use super::text;
+use crate::running::machine::Machine;
+use crate::values::dict::Dict;
+use crate::values::types::Entry;
+use crate::values::value::{Outcome, Takes, Value};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -125,13 +125,13 @@ impl Reader<'_> {
             return self.machine.call_with(own, vec![digits.into()]);
         }
         Ok(if is_float {
-            super::super::floats::parse(digits)
+            crate::values::floats::parse(digits)
                 .unwrap_or(f64::NAN)
                 .into()
         } else if let Ok(number) = digits.parse() {
             Value::Int(number)
         } else {
-            let number = super::super::big::Big::parse(digits.trim_start_matches('-'), 10);
+            let number = crate::values::big::Big::parse(digits.trim_start_matches('-'), 10);
             if digits.starts_with('-') {
                 number.negative().into()
             } else {
@@ -348,10 +348,10 @@ impl Writer<'_> {
 
     fn float(&self, number: f64) -> Outcome<String> {
         if number.is_finite() {
-            return Ok(super::super::floats::show(number));
+            return Ok(crate::values::floats::show(number));
         }
         if !self.allows_nan {
-            let number = super::super::floats::show(number);
+            let number = crate::values::floats::show(number);
             let message = format!("Out of range float values are not JSON compliant: {number}");
             return Err(self.machine.value_error(message));
         }
