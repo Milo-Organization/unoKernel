@@ -11,18 +11,15 @@ This is still an early version for developers. It has never run on real hardware
 - **USB sticks and SD cards** with FAT or exFAT open in `/drives`. exFAT can only be read. There is a new driver for SD card readers, by @eggdogo.
 - **An installer.** `setup` puts the kernel on a built-in disk, next to other systems. It only uses space that belongs to no partition.
 - **Python.** `python` runs programs in Python. It is written from scratch for this kernel, with about 70 of the common modules.
-- **Android apps.** The kernel starts `.apk` files like other programs. A new runtime, written from scratch, runs their code and draws their screens, without a copy of Android. Simple apps work, but no apps yet that need Google Play services, Jetpack Compose or code for ARM processors.
 - **Tailscale.** `tailscale up` connects the device to your Tailscale network.
 - **Secure connections.** Programs can use TLS 1.3, and `fetch` knows `https://`.
-- **Laptops.** The settings have a page for the battery: how long it lasts, the last day, and how worn it is. A power saver turns on by itself at 20%, and an empty battery turns the device off before anything breaks. The kernel reacts to the power button and the lid, and has a light sleep. There are drivers for precision touchpads and for the Intel AX200 Wi-Fi card.
-- **Speed.** Text, soft shapes, copying memory and numbers with a point use the vector registers of the processor, which makes them several times faster. Programs wake up on the millisecond instead of with the next tick, answers from the network arrive sooner, and processors sleep longer when there is nothing to do.
-- **Typing.** There are 44 keyboard layouts, also for Cyrillic, Greek, Hebrew, Arabic, Persian, Thai, Armenian and Georgian letters. Windows+Space goes from one to another.
-- **Languages.** Windows show text in most languages of Europe, and in Chinese, Japanese, Korean, Arabic, Persian, Hebrew, Thai, Vietnamese and more. Hebrew and Arabic go from right to left.
+- **Laptops.** The kernel shows the battery, reacts to the power button and the lid, and has a light sleep. There are drivers for precision touchpads and for the Intel AX200 Wi-Fi card.
+- **Typing.** There are 15 keyboard layouts.
 
 ## For developers
 
 - The system calls of 0.5.0 are still there, but programs now work for a user. What needed no permission before can fail, such as changing files at the top.
-- The `uno` library has new modules for windows, drawing, text, widgets, threads, TLS, users, settings of the system, and network tunnels. Threads of one program can play sound at the same time, and find out how much of it is still to be heard.
+- The `uno` library has new modules for windows, drawing, text, widgets, threads, TLS, users, settings of the system, and network tunnels.
 - `src/abi.rs` describes the new system calls.
 
 ## Known limits
@@ -31,7 +28,6 @@ This is still an early version for developers. It has never run on real hardware
 - The encryption (TLS, Wi-Fi, passwords and Tailscale) is new, and no expert has looked at it yet. Do not trust it with anything important.
 - Files on the disk are not encrypted.
 - No TLS 1.2, and no IPv6.
-- Nothing to write Chinese, Japanese, Korean or Vietnamese with, only to read them. No Indian scripts and no colored emoji.
 - Tailscale has only been tested with a simulated network, and with the real server up to the link for signing in.
 - Wi-Fi needs Intel's firmware, which is not included. The README says where it goes. Hidden networks and those with only WPA3 do not work.
 - No real sleep (S3), no graphics acceleration, and no control over the brightness of the screen.
