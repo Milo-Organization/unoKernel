@@ -1,14 +1,21 @@
-//! The time, and a steady tick from the timer of each processor's local APIC.
+//! The time, and the timer of each processor's local APIC.
+//!
+//! While a processor works, its timer ticks steadily, so that others get their turn. It
+//! comes earlier if a task wants to go on before that, so nobody has to wait for the
+//! next tick. A processor without work only wakes up for that, or a few times a second.
 
 use super::interrupts::{self, read_apic, write_apic};
-use super::{port, processors};
-use crate::power::rest;
+use super::{port, processors, speed};
+use crate::console::log;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 pub const TICKS_PER_SECOND: u64 = 100;
-/// How many times slower it ticks while the device rests. The clock below still
-/// needs a tick every few seconds.
-const SLOWER: u32 = 10;
+/// Between two ticks, in microseconds.
+const TICK: u64 = 1_000_000 / TICKS_PER_SECOND;
+/// The longest sleep, in microseconds. The clock below needs a tick every few seconds.
+const LONGEST: u64 = 250_000;
+/// Setting the timer to less than this is not worth it.
+const SHORTEST: u64 = 50;
 
 /// How fast the power management timer counts, on every PC.
 const PM_TIMER_SPEED: u64 = 3_579_545;
@@ -25,11 +32,17 @@ static PORT: AtomicU16 = AtomicU16::new(0);
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 /// The same at the time when the clock started.
 static CLOCK_START: AtomicU64 = AtomicU64::new(0);
+/// The latest time that anyone has seen, if it comes from `ticks`.
+static LATEST: AtomicU64 = AtomicU64::new(0);
 /// The number of `ticks` at that time.
 static FIRST_TICKS: AtomicU64 = AtomicU64::new(0);
 /// What the APIC's timer counts down from for each tick. It has the same speed
 /// on all processors. Zero means that the timer does not run.
 static PERIOD: AtomicU32 = AtomicU32::new(0);
+
+/// The steps of the clock in one of `ticks`, x 2^32, if those are good enough to tell the
+/// time. Reading them is a lot faster than asking the power management timer.
+static STEPS_IN_TICK: AtomicU64 = AtomicU64::new(0);
 
 /// Without a timer nothing can take turns on the CPU, or give up on a device.
 pub fn is_running() -> bool {
@@ -40,15 +53,54 @@ pub fn is_running() -> bool {
 pub fn tick() {
     let processor = processors::this();
     processor.ticks.fetch_add(1, Ordering::Relaxed);
+    processor.alarm.store(0, Ordering::Relaxed);
     steps();
-    // Each processor can only change its own timer.
-    let is_resting = rest::is_resting();
-    if processor.is_slow.swap(is_resting, Ordering::Relaxed) != is_resting {
-        let factor = if is_resting { SLOWER } else { 1 };
-        let period = PERIOD.load(Ordering::Relaxed).saturating_mul(factor);
-        // SAFETY: the timer of this processor runs already.
-        unsafe { write_apic(interrupts::TIMER_START, period) };
+    speed::follow();
+    // It starts again with the time of the last alarm, which can be very short, and the
+    // kernel may still be busy for a while before it sets a new one.
+    if processor.is_uneven.swap(false, Ordering::Relaxed) {
+        // SAFETY: the timer of this processor has just caused this interrupt.
+        unsafe { write_apic(interrupts::TIMER_START, PERIOD.load(Ordering::Relaxed)) };
     }
+}
+
+/// Sets the timer of this processor to its next tick, or to `until` if that comes
+/// earlier. That is a time in milliseconds. If the processor has nothing to do, it does
+/// not need any ticks. This has to run in the kernel.
+pub fn set_alarm(until: Option<u64>, is_idle: bool) {
+    let period = u64::from(PERIOD.load(Ordering::Relaxed));
+    if period == 0 {
+        return;
+    }
+    let now = microseconds();
+    // The bar on the first screen moves with the ticks.
+    let longest = if is_idle && !log::is_splashing() {
+        LONGEST
+    } else {
+        TICK
+    };
+    let mut wanted = now + longest;
+    if let Some(until) = until {
+        let until = until.saturating_mul(1000);
+        // One processor is enough for waking up a task.
+        if !is_idle || !processors::is_other_awake_at(until) {
+            wanted = wanted.min(until.max(now + SHORTEST));
+        }
+    }
+    let alarm = &processors::this().alarm;
+    let is_set = alarm.load(Ordering::Relaxed);
+    // An early one does no harm, because the next one is chosen after it. Moving it each
+    // time could mean that it never comes.
+    if is_set > now && is_set <= wanted {
+        return;
+    }
+    alarm.store(wanted, Ordering::Relaxed);
+    let count = ((wanted - now) * period / TICK).max(1);
+    let is_uneven = &processors::this().is_uneven;
+    is_uneven.store(count != period, Ordering::Relaxed);
+    // Each processor can only change its own timer.
+    // SAFETY: the timer of this processor runs already.
+    unsafe { write_apic(interrupts::TIMER_START, count as u32) };
 }
 
 fn read_pm_timer(port: u16) -> u32 {
@@ -62,6 +114,13 @@ fn steps() -> u64 {
     let port = PORT.load(Ordering::Relaxed);
     if port == 0 {
         return 0;
+    }
+    let factor = STEPS_IN_TICK.load(Ordering::Relaxed);
+    if factor != 0 {
+        let passed = ticks().saturating_sub(FIRST_TICKS.load(Ordering::Relaxed));
+        let now = ((u128::from(passed) * u128::from(factor)) >> 32) as u64;
+        // Two processors can be a few ticks apart.
+        return now.max(LATEST.fetch_max(now, Ordering::Relaxed));
     }
     let before = CLOCK.load(Ordering::SeqCst);
     let passed = read_pm_timer(port).wrapping_sub(before as u32) & PM_TIMER_MASK;
@@ -118,6 +177,14 @@ pub fn wait_exactly(microseconds: u64) {
     wait_until(microseconds, || false);
 }
 
+/// Whether `ticks` always go on at the same speed, on all processors together. Newer
+/// processors promise that.
+fn are_ticks_steady() -> bool {
+    use core::arch::x86_64::__cpuid;
+    const POWER: u32 = 0x8000_0007;
+    __cpuid(0x8000_0000).eax >= POWER && __cpuid(POWER).edx & 1 << 8 != 0
+}
+
 /// Waits by watching the power management timer, and returns how many of its
 /// steps went by. That can be a bit more than asked for.
 fn wait_pm_timer(port: u16, steps: u32) -> Result<u32, &'static str> {
@@ -143,19 +210,23 @@ fn wait_pm_timer(port: u16, steps: u32) -> Result<u32, &'static str> {
 pub unsafe fn init(pm_timer: Option<u16>) -> Result<(), &'static str> {
     let port = pm_timer.ok_or("there is no power management timer to measure with")?;
     let mut speeds = [0; 3];
+    let mut factors = [0; 3];
     // SAFETY: the caller promises that the local APIC is ready.
     unsafe {
         write_apic(interrupts::TIMER_DIVIDER, DIVIDE_BY_16);
-        for speed in &mut speeds {
+        for (speed, factor) in speeds.iter_mut().zip(&mut factors) {
             write_apic(interrupts::TIMER_START, u32::MAX);
             let before = read_apic(interrupts::TIMER_COUNT);
+            let first = ticks();
             let steps = wait_pm_timer(port, PM_TIMER_SPEED as u32 / 50)?;
+            *factor = (u64::from(steps) << 32) / (ticks() - first).max(1);
             let counted = before - read_apic(interrupts::TIMER_COUNT);
             *speed = u64::from(counted) * PM_TIMER_SPEED / u64::from(steps);
         }
         // The firmware can take the CPU away in the middle of a measurement.
         // The middle one of three is still right if that happens once.
         speeds.sort_unstable();
+        factors.sort_unstable();
         let period = u32::try_from(speeds[1] / TICKS_PER_SECOND)
             .ok()
             .filter(|&period| period > 0)
@@ -164,6 +235,9 @@ pub unsafe fn init(pm_timer: Option<u16>) -> Result<(), &'static str> {
         CLOCK.store(now, Ordering::Relaxed);
         CLOCK_START.store(now, Ordering::Relaxed);
         FIRST_TICKS.store(ticks(), Ordering::Relaxed);
+        if are_ticks_steady() {
+            STEPS_IN_TICK.store(factors[1], Ordering::Relaxed);
+        }
         PORT.store(port, Ordering::Relaxed);
         PERIOD.store(period, Ordering::Relaxed);
         start_here();

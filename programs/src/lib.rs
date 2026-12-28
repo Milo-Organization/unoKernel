@@ -22,6 +22,7 @@ pub use uno_shared::{abi, png};
 mod device;
 mod graphics;
 mod interface;
+mod processor;
 pub mod tls;
 
 pub use abi::{BLOCK_SIZE, Ending, Error, FOREVER, PAGE_SIZE};
@@ -36,6 +37,7 @@ pub use graphics::{color, drawing, icons, outline, qr_code, shapes, status_icons
 pub use interface::console::{Output, clear_screen, read_key, read_key_within, read_line};
 pub use interface::screen::screen_size;
 pub use interface::{keys, motion, mouse, screen, widgets, windows};
+pub use processor::rows;
 
 use core::arch::asm;
 

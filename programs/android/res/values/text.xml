@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Look.TextAppearance" parent="">
+        <item name="textColor">?attr/textColorPrimary</item>
+        <item name="textColorHint">?attr/textColorHint</item>
+        <item name="textColorHighlight">?attr/textColorHighlight</item>
+        <item name="textColorLink">?attr/textColorLink</item>
+        <item name="textSize">14sp</item>
+        <item name="textStyle">normal</item>
+    </style>
+    <style name="Look.TextAppearance.Display4"><item name="textSize">112sp</item></style>
+    <style name="Look.TextAppearance.Display3"><item name="textSize">56sp</item></style>
+    <style name="Look.TextAppearance.Display2"><item name="textSize">45sp</item></style>
+    <style name="Look.TextAppearance.Display1"><item name="textSize">34sp</item></style>
+    <style name="Look.TextAppearance.Headline"><item name="textSize">24sp</item></style>
+    <style name="Look.TextAppearance.Title">
+        <item name="textSize">20sp</item>
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+    <style name="Look.TextAppearance.Subhead"><item name="textSize">16sp</item></style>
+    <style name="Look.TextAppearance.Body2"><item name="fontFamily">sans-serif-medium</item></style>
+    <style name="Look.TextAppearance.Body1" />
+    <style name="Look.TextAppearance.Caption">
+        <item name="textSize">12sp</item>
+        <item name="textColor">?attr/textColorSecondary</item>
+    </style>
+    <style name="Look.TextAppearance.Menu"><item name="textSize">16sp</item></style>
+    <style name="Look.TextAppearance.Button">
+        <item name="fontFamily">sans-serif-medium</item>
+    </style>
+    <style name="Look.TextAppearance.Large"><item name="textSize">22sp</item></style>
+    <style name="Look.TextAppearance.Medium">
+        <item name="textSize">18sp</item>
+        <item name="textColor">?attr/textColorSecondary</item>
+    </style>
+    <style name="Look.TextAppearance.Small"><item name="textColor">?attr/textColorTertiary</item></style>
+    <style name="Look.TextAppearance.WindowTitle"><item name="textSize">20sp</item></style>
+    <style name="Look.TextAppearance.DialogWindowTitle"><item name="textSize">24sp</item></style>
+    <style name="Look.TextAppearance.SearchResult"><item name="textSize">16sp</item></style>
+    <style name="Look.TextAppearance.Widget" />
+    <style name="Look.TextAppearance.Widget.ActionBar" />
+    <style name="Look.TextAppearance.Widget.ActionBar.Title"><item name="textSize">22sp</item></style>
+    <style name="Look.TextAppearance.Widget.ActionBar.Subtitle">
+        <item name="textColor">?attr/textColorSecondary</item>
+    </style>
+    <style name="Look.TextAppearance.Widget.Toolbar" />
+    <style name="Look.TextAppearance.Widget.Toolbar.Title"><item name="textSize">22sp</item></style>
+    <style name="Look.TextAppearance.Widget.Toolbar.Subtitle">
+        <item name="textColor">?attr/textColorSecondary</item>
+    </style>
+    <style name="Look.TextAppearance.Widget.Button"><item name="fontFamily">sans-serif-medium</item></style>
+    <style name="Look.TextAppearance.Widget.Button.Borderless.Colored" parent="Look.TextAppearance">
+        <item name="fontFamily">sans-serif-medium</item>
+        <item name="textColor">?attr/lookPrimary</item>
+    </style>
+    <style name="Look.TextAppearance.Widget.EditText"><item name="textSize">16sp</item></style>
+    <style name="Look.TextAppearance.Widget.TextView" />
+    <style name="Look.TextAppearance.Widget.TextView.PopupMenu"><item name="textSize">16sp</item></style>
+</resources>

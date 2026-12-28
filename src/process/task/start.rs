@@ -1,6 +1,6 @@
 //! Starts tasks: programs, their threads, and parts of the kernel.
 
-use super::{Program, State, TASKS, Task, current, new_id};
+use super::{Program, State, TASKS, Task, USED_PLACES, current, new_id};
 use crate::FRAMES;
 use crate::abi::Error;
 use crate::cpu::context;
@@ -8,6 +8,7 @@ use crate::cpu::{self, processors};
 use crate::storage::unofs::Path;
 use crate::users::{User, limits};
 use crate::util::text::Text;
+use core::sync::atomic::Ordering;
 
 /// Whether a new program has root.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,7 @@ pub(super) fn add(
         limits,
         ..Task::FREE
     };
+    USED_PLACES.fetch_max(place + 1, Ordering::Relaxed);
     drop(tasks);
     processors::wake_one();
     Ok(id)

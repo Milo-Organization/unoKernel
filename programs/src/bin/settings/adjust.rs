@@ -6,7 +6,7 @@ use super::clock::MOST_SHIFT;
 use super::keyboard::{self, MOST_TRIED};
 use super::view::Target;
 use uno::screen::KeyEvent;
-use uno::system::ChosenLayouts;
+use uno::system::{ChosenLayouts, PowerSaver};
 use uno::{keys, system};
 
 /// How long a button is held before it repeats, and how often it does then, in
@@ -44,6 +44,15 @@ impl Settings {
         // So that the keys can be tried at once.
         let _ = system::use_layout(Some(number.unwrap_or(first)));
         self.view.tried.clear();
+        self.refresh();
+        self.is_dirty = true;
+    }
+
+    /// Changes when the device saves power.
+    pub(super) fn save_power(&mut self, saver: PowerSaver) {
+        if system::set_power_saver(saver).is_err() {
+            self.say("This only counts until the device starts again".into());
+        }
         self.refresh();
         self.is_dirty = true;
     }

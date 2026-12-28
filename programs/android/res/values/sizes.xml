@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="app_icon_size">48dp</dimen>
+    <dimen name="thumbnail_width">192dp</dimen>
+    <dimen name="thumbnail_height">192dp</dimen>
+    <dimen name="notification_large_icon_width">64dp</dimen>
+    <dimen name="notification_large_icon_height">64dp</dimen>
+    <dimen name="system_app_widget_background_radius">28dp</dimen>
+    <dimen name="system_app_widget_inner_radius">20dp</dimen>
+    <item name="dialog_min_width_major" type="dimen">65%</item>
+    <item name="dialog_min_width_minor" type="dimen">95%</item>
+    <integer name="config_shortAnimTime">200</integer>
+    <integer name="config_mediumAnimTime">400</integer>
+    <integer name="config_longAnimTime">500</integer>
+    <integer name="status_bar_notification_info_maxnum">999</integer>
+</resources>

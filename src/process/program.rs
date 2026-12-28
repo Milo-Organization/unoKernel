@@ -140,6 +140,25 @@ pub fn path_of(name: &str) -> Result<Path, Error> {
     folder.join(name)
 }
 
+/// Android apps begin like this, as all ZIP archives do.
+const APP_START: &[u8] = b"PK\x03\x04";
+/// The program that runs them.
+const APP_RUNNER: &str = "android";
+
+/// Puts a program from a file in memory. For an Android app, that is the program
+/// that runs it. It gets the path instead of an argument, but it still counts as the
+/// app, so that every app has limits of its own.
+fn load_stored(path: &Path, argument: &str) -> Result<Program, Error> {
+    let mut start = [0; APP_START.len()];
+    if files::read(path, 0, &mut start)? < start.len() || start != APP_START {
+        return load(File::Stored(path), argument);
+    }
+    let mut files = FILES.get().iter();
+    let runner = files.find(|file| file.name.as_str().eq_ignore_ascii_case(APP_RUNNER));
+    let runner = runner.ok_or(Error::BadProgram)?;
+    load(File::Loaded(runner.data), path.as_str())
+}
+
 /// Finds a program and puts it in memory.
 fn prepare(name: &str, argument: &str, terminal: Option<u64>) -> Result<(Text, Program), Error> {
     if argument.len() > MAX_ARGUMENT || !crate::cpu::timer::is_running() {
@@ -151,7 +170,7 @@ fn prepare(name: &str, argument: &str, terminal: Option<u64>) -> Result<(Text, P
         Some(file) => (file.name, load(File::Loaded(file.data), argument)?),
         None => {
             let path = path_of(name)?;
-            let program = load(File::Stored(&path), argument);
+            let program = load_stored(&path, argument);
             let mut program = program.map_err(|error| match error {
                 // Without a disk, there is no such program either.
                 Error::NoStorage | Error::NotFormatted => Error::NotFound,

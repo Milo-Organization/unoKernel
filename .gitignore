@@ -15,6 +15,7 @@
 *.efi
 *.map
 *.sym
+__pycache__/
 
 # Bootable and disk images
 *.iso

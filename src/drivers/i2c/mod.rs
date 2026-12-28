@@ -139,7 +139,6 @@ fn open(place: Place) -> Result<hid::Touchpad<Device>, Problem> {
 
 /// Turns what a touchpad reports into motion, as long as it works.
 fn follow(mut device: hid::Touchpad<Device>) {
-    /// The timer has no shorter steps.
     const PAUSE: u64 = 10;
     /// More than a touchpad sends between two looks.
     const MOST_REPORTS: usize = 8;
@@ -168,7 +167,7 @@ fn follow(mut device: hid::Touchpad<Device>) {
             }
         }
         touchpad.pass_time(timer::milliseconds());
-        task::sleep(PAUSE);
+        task::wait_for(Some(task::next_step(PAUSE)), || false);
     }
     // Nothing should stay pressed.
     touchpad.handle(&[], false, timer::milliseconds());

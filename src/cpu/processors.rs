@@ -41,8 +41,13 @@ pub struct Processor {
     /// The number that interrupts for it have to go to.
     id: AtomicU32,
     pub ticks: AtomicU64,
-    /// Its timer is slow, because the device rests.
+    /// When its timer comes next, in microseconds, or zero if that is not known.
+    pub alarm: AtomicU64,
+    /// The timer is set to something else than the time between two ticks.
+    pub is_uneven: AtomicBool,
+    /// It runs slowly to save power, and `speed` knows how it was before.
     pub is_slow: AtomicBool,
+    pub normal_speed: AtomicU64,
 }
 
 // `system_call_entry` uses these numbers.
@@ -62,7 +67,10 @@ static PROCESSORS: [Processor; MAX_PROCESSORS] = [const {
         has_old_pages: AtomicBool::new(false),
         id: AtomicU32::new(0),
         ticks: AtomicU64::new(0),
+        alarm: AtomicU64::new(0),
+        is_uneven: AtomicBool::new(false),
         is_slow: AtomicBool::new(false),
+        normal_speed: AtomicU64::new(0),
     }
 }; MAX_PROCESSORS];
 
@@ -134,6 +142,17 @@ pub fn share_kernel() {
         leave_kernel();
         enter_kernel();
     }
+}
+
+/// Whether another processor sleeps and has its timer set to this time or earlier, in
+/// microseconds.
+pub fn is_other_awake_at(until: u64) -> bool {
+    let me = index();
+    let mut others = (0..).zip(&PROCESSORS).filter(|&(i, _)| i != me);
+    others.any(|(_, processor)| {
+        let alarm = processor.alarm.load(Ordering::Relaxed);
+        processor.idle.load(Ordering::Relaxed) && alarm != 0 && alarm <= until
+    })
 }
 
 /// Says whether this processor is about to sleep. After `true`, it has to look
@@ -440,10 +459,19 @@ pub fn self_test(hardware: &Hardware) {
             .map(|p| p.ticks.load(Ordering::Relaxed))
     };
     let before = ticks();
-    task::sleep(200);
+    task::sleep(600);
     let after = ticks();
     for index in 0..count() {
+        // They all wake up now and then, but not all the time.
         let passed = after[index] - before[index];
-        assert!((15..=30).contains(&passed), "{index} had {passed} ticks");
+        assert!((1..=200).contains(&passed), "{index} had {passed} ticks");
     }
+    // Nobody has to wait for a tick.
+    let start = timer::microseconds();
+    (0..20).for_each(|_| task::sleep(3));
+    let passed = timer::microseconds() - start;
+    assert!(
+        (55_000..150_000).contains(&passed),
+        "60 ms took {passed} us"
+    );
 }

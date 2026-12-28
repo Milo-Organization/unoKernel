@@ -9,6 +9,7 @@ extern crate alloc;
 mod accounts;
 mod adjust;
 mod asking;
+mod battery;
 mod clock;
 mod device;
 mod keyboard;
@@ -26,7 +27,7 @@ use look::{look_around, name_of};
 use uno::drawing::Canvas;
 use uno::motion::Spring;
 use uno::screen::KeyEvent;
-use uno::system::{WifiInfo, wifi};
+use uno::system::{PowerSaver, WifiInfo, wifi};
 use uno::widgets::{Ui, slider_value};
 use uno::windows::{Event, Window};
 use uno::{Error, keys, sound};
@@ -81,6 +82,7 @@ fn run(argument: &str) -> Result<(), Error> {
     };
     settings.refresh();
     settings.view.follow_volume(true);
+    settings.view.follow_saver(true);
     if page == Page::Keyboard {
         settings.open_slot(false);
     }
@@ -139,6 +141,7 @@ impl Settings {
         let model = look_around(self.view.page);
         if model != self.view.model {
             self.view.model = model;
+            self.view.follow_saver(false);
             if self.view.hover.held() != Some(Target::Slider) {
                 self.view.follow_volume(false);
             }
@@ -168,7 +171,7 @@ impl Settings {
         }
     }
 
-    fn say(&mut self, message: String) {
+    pub(crate) fn say(&mut self, message: String) {
         if message != self.view.message {
             self.view.message = message;
             self.is_dirty = true;
@@ -257,6 +260,16 @@ impl Settings {
                 }
             }
             Some(Target::Mute) => self.toggle_mute(),
+            Some(Target::Saver) => {
+                let saver = self.view.model.saver;
+                let is_on = !saver.is_on;
+                self.save_power(PowerSaver { is_on, ..saver });
+            }
+            Some(Target::SaverBelow(place)) => {
+                let saver = self.view.model.saver;
+                let below = battery::BELOW[place];
+                self.save_power(PowerSaver { below, ..saver });
+            }
             Some(Target::Slot(is_second)) => self.open_slot(is_second),
             Some(Target::Layout(row)) => self.choose_layout(row),
             Some(Target::Reset) => self.set_shift(0),
@@ -320,6 +333,7 @@ impl Settings {
         self.view.model = look_around(page);
         self.view.slider = Spring::new(0, 90, 500);
         self.view.follow_volume(true);
+        self.view.follow_saver(true);
         if page == Page::Keyboard {
             self.open_slot(false);
         }

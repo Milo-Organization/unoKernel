@@ -1,9 +1,9 @@
 //! Finds out what a page shows.
 
-use super::view::{Allowed, Model, Network, Page, Person, Task};
+use super::view::{Allowed, Eater, Model, Network, Page, Person, Task};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use uno::system::{self, WifiInfo, wifi};
+use uno::system::{self, POWER_SAMPLES, PowerSample, WifiInfo, wifi};
 use uno::{files, network, sound, users};
 
 pub fn name_of(network: &WifiInfo) -> String {
@@ -32,6 +32,15 @@ pub fn look_around(page: Page) -> Model {
         }
         Page::Sound => {
             model.volume = Some(sound::volume().map_err(|error| error.to_string()));
+        }
+        Page::Battery => {
+            let power = system::power();
+            model.power = (power.state, power.percent, power.minutes);
+            model.batteries = system::batteries().collect();
+            let mut samples = [PowerSample::EMPTY; POWER_SAMPLES];
+            model.history = system::power_history(&mut samples).to_vec();
+            model.saver = system::power_saver();
+            model.eaters = eaters();
         }
         Page::Keyboard => {
             model.layouts = system::layouts()
@@ -83,6 +92,30 @@ pub fn look_around(page: Page) -> Model {
         }
     }
     model
+}
+
+/// The programs that have worked the most, and how much of all work that was.
+fn eaters() -> Vec<Eater> {
+    const MOST: usize = 5;
+
+    let mut all: Vec<(String, u64)> = Vec::new();
+    for task in system::tasks().filter(|task| task.is_program != 0) {
+        // The same program can run several times.
+        match all.iter_mut().find(|(name, _)| name == task.name()) {
+            Some((_, used)) => *used += task.used,
+            None => all.push((task.name().to_string(), task.used)),
+        }
+    }
+    let total = all.iter().map(|(_, used)| used).sum::<u64>().max(1);
+    all.sort_by_key(|&(_, used)| core::cmp::Reverse(used));
+    all.truncate(MOST);
+    all.into_iter()
+        .map(|(name, used)| Eater {
+            name,
+            seconds: used / 1_000_000,
+            percent: (used * 100 / total) as u8,
+        })
+        .collect()
 }
 
 /// The folder for programs that did not come with the system.

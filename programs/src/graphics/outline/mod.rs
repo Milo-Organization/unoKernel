@@ -175,19 +175,42 @@ impl<'a> Paint<'a> {
     }
 }
 
-/// Draws the part of an outline that is in a tile. The cells for it are zero
-/// before and after.
-fn band(
-    canvas: &mut Canvas,
-    tile: Area,
-    cells: &mut [i32],
+/// Like `fill_within`, but it only finds out how much of each pixel is covered, with
+/// 255 for all of it. `mask` needs one byte for every pixel of the bounds, and has to be
+/// zero. If they are too large, nothing happens, and this returns `false`.
+pub(crate) fn cover(
+    mask: &mut [u8],
+    bounds: Area,
     steps: impl Iterator<Item = Step>,
-    paint: &Paint,
-) {
+    contrast: Option<&Contrast>,
+) -> bool {
+    let (width, height) = (bounds.width as usize, bounds.height as usize);
+    let stride = width + 2;
+    if stride * height > BIG || width * height > mask.len() {
+        return false;
+    }
+    let mut cells = [0; BIG];
+    trace(&mut cells, bounds, steps);
+    let rows = cells.chunks_exact(stride).zip(mask.chunks_exact_mut(width));
+    for (cells, mask) in rows.take(height) {
+        let mut sum = 0;
+        for (share, cell) in mask.iter_mut().zip(cells) {
+            sum += *cell;
+            let mut cover = (sum.unsigned_abs().min(FULL as u32) + 16) >> 5;
+            if let Some(table) = contrast {
+                cover = u32::from(table[cover as usize]);
+            }
+            *share = cover.min(255) as u8;
+        }
+    }
+    true
+}
+
+/// Puts the edges of an outline into the cells of a tile, which have to be zero.
+fn trace(cells: &mut [i32], tile: Area, steps: impl Iterator<Item = Step>) {
     let stride = tile.width as usize + 2;
-    let used = stride * tile.height as usize;
     let mut edges = Edges {
-        cells: &mut cells[..used],
+        cells,
         stride,
         width: tile.width * 64,
         height: tile.height * 64,
@@ -216,7 +239,20 @@ fn band(
         }
     }
     edges.line(pen, start);
+}
 
+/// Draws the part of an outline that is in a tile. The cells for it are zero
+/// before and after.
+fn band(
+    canvas: &mut Canvas,
+    tile: Area,
+    cells: &mut [i32],
+    steps: impl Iterator<Item = Step>,
+    paint: &Paint,
+) {
+    let stride = tile.width as usize + 2;
+    let used = stride * tile.height as usize;
+    trace(&mut cells[..used], tile, steps);
     let red_blue = paint.color & 0x00FF_00FF;
     let green = paint.color & 0x0000_FF00;
     for (row, cells) in cells[..used].chunks_exact_mut(stride).enumerate() {

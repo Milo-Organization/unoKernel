@@ -422,3 +422,16 @@ pub const KEEP_RUNNING: u64 = 92;
 /// letters of many languages. Takes 0 to get its size, and 1 to get the address where
 /// the program can read it from then on. Fails with `NotFound` if it is not there.
 pub const LETTERS: u64 = 93;
+
+/// Describes one battery. Takes a place, which starts at zero, and the address of a
+/// `BatteryInfo`. Fails with `NotFound` after the last one.
+pub const BATTERY: u64 = 94;
+
+/// Tells how full the batteries were in the last day, or since the device started.
+/// Takes the address for some `PowerSample`s, and how many fit there. The oldest one
+/// comes first. Returns how many there are.
+pub const POWER_HISTORY: u64 = 95;
+
+/// When the device saves power. Takes 0 to return the code of a `PowerSaver`, or 1 and
+/// a new one, which is kept over restarts.
+pub const POWER_SAVER: u64 = 96;

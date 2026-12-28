@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cancel">Cancel</string>
+    <string name="copy">Copy</string>
+    <string name="copyUrl">Copy link</string>
+    <string name="cut">Cut</string>
+    <string name="no">Cancel</string>
+    <string name="ok">OK</string>
+    <string name="paste">Paste</string>
+    <string name="paste_as_plain_text">Paste as plain text</string>
+    <string name="search_go">Search</string>
+    <string name="selectAll">Select all</string>
+    <string name="selectTextMode">Select text</string>
+    <string name="unknownName">(Unknown)</string>
+    <string name="untitled">&lt;Untitled&gt;</string>
+    <string name="yes">OK</string>
+    <string name="dialog_alert_title">Attention</string>
+    <string name="autofill">Autofill</string>
+    <string name="VideoView_error_button">OK</string>
+    <string name="VideoView_error_title">Video problem</string>
+    <string name="VideoView_error_text_unknown">This video can\'t be played.</string>
+    <string name="look_on">On</string>
+    <string name="look_off">Off</string>
+</resources>

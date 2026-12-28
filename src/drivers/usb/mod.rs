@@ -132,8 +132,9 @@ extern "sysv64" fn run() -> ! {
             }
             next_check = timer::milliseconds() + PORT_INTERVAL;
         }
-        let until = timer::milliseconds() + 10;
-        task::wait_for(Some(until), || storage::has_work() || network::has_work());
+        task::wait_for(Some(task::next_step(10)), || {
+            storage::has_work() || network::has_work()
+        });
     }
 }
 

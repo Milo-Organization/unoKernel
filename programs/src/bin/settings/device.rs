@@ -15,7 +15,7 @@ use uno::widgets::{Button, GROUP_GAP, Kind, Row, Ui, group_corners, value_width}
 
 const SECTION: i32 = super::pages::SECTION;
 
-fn duration(minutes: u64) -> String {
+pub fn duration(minutes: u64) -> String {
     if minutes < 60 {
         format!("{minutes} min")
     } else {

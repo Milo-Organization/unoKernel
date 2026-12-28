@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_checked="true">
+        <inset android:inset="4dp">
+            <shape android:shape="oval">
+                <solid android:color="?attr/lookOnPrimary" />
+                <size android:width="24dp" android:height="24dp" />
+            </shape>
+        </inset>
+    </item>
+    <item>
+        <inset android:inset="8dp">
+            <shape android:shape="oval">
+                <solid android:color="?attr/lookOutline" />
+                <size android:width="16dp" android:height="16dp" />
+            </shape>
+        </inset>
+    </item>
+</selector>

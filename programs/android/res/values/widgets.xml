@@ -1,0 +1,225 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Look.Widget" parent="" />
+    <style name="Look.Animation" parent="" />
+    <style name="Look.Widget.TextView">
+        <item name="textAppearance">?attr/textAppearance</item>
+        <item name="textSelectHandle">@null</item>
+    </style>
+    <style name="Look.Widget.TextView.ListSeparator">
+        <item name="textAppearance">@style/Look.TextAppearance.Button</item>
+        <item name="textColor">?attr/lookPrimary</item>
+        <item name="paddingLeft">16dp</item>
+        <item name="paddingTop">16dp</item>
+        <item name="paddingBottom">8dp</item>
+    </style>
+    <style name="Look.Widget.TextView.SpinnerItem">
+        <item name="textAppearance">@style/Look.TextAppearance.Subhead</item>
+        <item name="paddingLeft">8dp</item>
+        <item name="paddingRight">8dp</item>
+        <item name="gravity">center_vertical</item>
+    </style>
+    <style name="Look.Widget.Button">
+        <item name="background">@drawable/look_button</item>
+        <item name="textAppearance">@style/Look.TextAppearance.Button</item>
+        <item name="textColor">@color/look_button_text</item>
+        <item name="minHeight">40dp</item>
+        <item name="minWidth">64dp</item>
+        <item name="focusable">true</item>
+        <item name="clickable">true</item>
+        <item name="gravity">center</item>
+    </style>
+    <style name="Look.Widget.Button.Small">
+        <item name="minHeight">32dp</item>
+        <item name="minWidth">48dp</item>
+    </style>
+    <style name="Look.Widget.Button.Colored">
+        <item name="background">@drawable/look_button_strong</item>
+        <item name="textColor">@color/look_button_strong_text</item>
+    </style>
+    <style name="Look.Widget.Button.Toggle">
+        <item name="background">@drawable/look_button_toggle</item>
+        <item name="textColor">@color/look_button_toggle_text</item>
+        <item name="textOn">@string/look_on</item>
+        <item name="textOff">@string/look_off</item>
+    </style>
+    <style name="Look.Widget.Button.Borderless">
+        <item name="background">@drawable/look_button_flat</item>
+        <item name="textColor">@color/look_text</item>
+    </style>
+    <style name="Look.Widget.Button.Borderless.Small"><item name="minHeight">32dp</item></style>
+    <style name="Look.Widget.Button.Borderless.Colored"><item name="textColor">@color/look_primary_text</item></style>
+    <style name="Look.Widget.ImageButton">
+        <item name="background">@drawable/look_button</item>
+        <item name="focusable">true</item>
+        <item name="clickable">true</item>
+        <item name="scaleType">center</item>
+    </style>
+    <style name="Look.Widget.ButtonBar">
+        <item name="paddingLeft">12dp</item>
+        <item name="paddingRight">12dp</item>
+        <item name="gravity">end</item>
+    </style>
+    <style name="Look.Widget.EditText">
+        <item name="background">?attr/editTextBackground</item>
+        <item name="textAppearance">@style/Look.TextAppearance.Subhead</item>
+        <item name="textColor">?attr/editTextColor</item>
+        <item name="focusable">true</item>
+        <item name="focusableInTouchMode">true</item>
+        <item name="clickable">true</item>
+        <item name="gravity">center_vertical</item>
+        <item name="minHeight">44dp</item>
+    </style>
+    <style name="Look.Widget.AutoCompleteTextView" parent="Look.Widget.EditText" />
+    <style name="Look.Widget.CompoundButton">
+        <item name="textAppearance">@style/Look.TextAppearance.Subhead</item>
+        <item name="textColor">@color/look_text</item>
+        <item name="focusable">true</item>
+        <item name="clickable">true</item>
+        <item name="gravity">center_vertical|start</item>
+        <item name="minHeight">40dp</item>
+        <item name="background">@null</item>
+    </style>
+    <style name="Look.Widget.CompoundButton.CheckBox"><item name="button">@drawable/look_check</item></style>
+    <style name="Look.Widget.CompoundButton.RadioButton"><item name="button">@drawable/look_radio</item></style>
+    <style name="Look.Widget.CompoundButton.Star"><item name="button">@drawable/look_star</item></style>
+    <style name="Look.Widget.CompoundButton.Switch">
+        <item name="track">@drawable/look_switch_track</item>
+        <item name="thumb">@drawable/look_switch_thumb</item>
+        <item name="switchMinWidth">52dp</item>
+        <item name="switchPadding">16dp</item>
+        <item name="showText">false</item>
+    </style>
+    <style name="Look.Widget.CheckedTextView" parent="Look.Widget.TextView" />
+    <style name="Look.Widget.ListView">
+        <item name="listSelector">?attr/selectableItemBackground</item>
+        <item name="divider">?attr/listDivider</item>
+        <item name="focusable">true</item>
+        <item name="clickable">true</item>
+        <item name="scrollbars">vertical</item>
+    </style>
+    <style name="Look.Widget.ListView.DropDown"><item name="divider">@null</item></style>
+    <style name="Look.Widget.ExpandableListView" parent="Look.Widget.ListView" />
+    <style name="Look.Widget.GridView">
+        <item name="listSelector">?attr/selectableItemBackground</item>
+        <item name="focusable">true</item>
+        <item name="clickable">true</item>
+        <item name="scrollbars">vertical</item>
+    </style>
+    <style name="Look.Widget.ScrollView"><item name="scrollbars">vertical|horizontal</item></style>
+    <style name="Look.Widget.HorizontalScrollView" parent="Look.Widget.ScrollView" />
+    <style name="Look.Widget.ProgressBar">
+        <item name="indeterminateOnly">true</item>
+        <item name="indeterminateDrawable">@drawable/look_circle</item>
+        <item name="minWidth">48dp</item>
+        <item name="maxWidth">48dp</item>
+        <item name="minHeight">48dp</item>
+        <item name="maxHeight">48dp</item>
+    </style>
+    <style name="Look.Widget.ProgressBar.Large">
+        <item name="minWidth">76dp</item>
+        <item name="maxWidth">76dp</item>
+        <item name="minHeight">76dp</item>
+        <item name="maxHeight">76dp</item>
+    </style>
+    <style name="Look.Widget.ProgressBar.Small">
+        <item name="minWidth">16dp</item>
+        <item name="maxWidth">16dp</item>
+        <item name="minHeight">16dp</item>
+        <item name="maxHeight">16dp</item>
+    </style>
+    <style name="Look.Widget.ProgressBar.Horizontal">
+        <item name="indeterminateOnly">false</item>
+        <item name="progressDrawable">@drawable/look_progress</item>
+        <item name="indeterminateDrawable">@drawable/look_progress</item>
+        <item name="minWidth">0dp</item>
+        <item name="minHeight">8dp</item>
+        <item name="maxHeight">8dp</item>
+    </style>
+    <style name="Look.Widget.SeekBar">
+        <item name="indeterminateOnly">false</item>
+        <item name="progressDrawable">@drawable/look_progress</item>
+        <item name="indeterminateDrawable">@drawable/look_progress</item>
+        <item name="thumb">@drawable/look_thumb</item>
+        <item name="minWidth">0dp</item>
+        <item name="minHeight">8dp</item>
+        <item name="maxHeight">8dp</item>
+        <item name="focusable">true</item>
+        <item name="clickable">true</item>
+        <item name="paddingLeft">16dp</item>
+        <item name="paddingRight">16dp</item>
+    </style>
+    <style name="Look.Widget.RatingBar">
+        <item name="indeterminateOnly">false</item>
+        <item name="progressDrawable">@drawable/look_star</item>
+        <item name="minHeight">40dp</item>
+        <item name="numStars">5</item>
+        <item name="progressTint">?attr/colorControlActivated</item>
+        <item name="progressBackgroundTint">?attr/lookOutline</item>
+    </style>
+    <style name="Look.Widget.RatingBar.Small">
+        <item name="minHeight">16dp</item>
+        <item name="isIndicator">true</item>
+    </style>
+    <style name="Look.Widget.Spinner">
+        <item name="background">@drawable/look_spinner</item>
+        <item name="focusable">true</item>
+        <item name="clickable">true</item>
+        <item name="gravity">start|center_vertical</item>
+        <item name="spinnerMode">dropdown</item>
+        <item name="popupBackground">@drawable/look_popup</item>
+    </style>
+    <style name="Look.Widget.DropDownItem">
+        <item name="textAppearance">@style/Look.TextAppearance.Subhead</item>
+        <item name="paddingLeft">16dp</item>
+        <item name="paddingRight">16dp</item>
+        <item name="gravity">center_vertical</item>
+    </style>
+    <style name="Look.Widget.DropDownItem.Spinner" />
+    <style name="Look.Widget.PopupMenu">
+        <item name="popupBackground">@drawable/look_popup</item>
+        <item name="popupElevation">6dp</item>
+    </style>
+    <style name="Look.Widget.ListPopupWindow" parent="Look.Widget.PopupMenu" />
+    <style name="Look.Widget.PopupWindow">
+        <item name="popupBackground">@drawable/look_popup</item>
+        <item name="popupElevation">6dp</item>
+    </style>
+    <style name="Look.Widget.ActionBar" parent="Look.Widget.Toolbar">
+        <item name="titleTextAppearance">@style/Look.TextAppearance.Widget.ActionBar.Title</item>
+        <item name="subtitleTextAppearance">@style/Look.TextAppearance.Widget.ActionBar.Subtitle</item>
+        <item name="titleTextStyle">@style/Look.TextAppearance.Widget.ActionBar.Title</item>
+        <item name="subtitleTextStyle">@style/Look.TextAppearance.Widget.ActionBar.Subtitle</item>
+        <item name="background">?attr/colorPrimary</item>
+        <item name="displayOptions">showTitle</item>
+        <item name="height">?attr/actionBarSize</item>
+    </style>
+    <style name="Look.Widget.ActionMode" parent="Look.Widget.ActionBar" />
+    <style name="Look.Widget.ActionButton">
+        <item name="background">?attr/actionBarItemBackground</item>
+        <item name="paddingLeft">12dp</item>
+        <item name="paddingRight">12dp</item>
+        <item name="minWidth">48dp</item>
+        <item name="minHeight">48dp</item>
+        <item name="gravity">center</item>
+        <item name="focusable">true</item>
+        <item name="clickable">true</item>
+    </style>
+    <style name="Look.Widget.Toolbar">
+        <item name="titleTextAppearance">@style/Look.TextAppearance.Widget.Toolbar.Title</item>
+        <item name="subtitleTextAppearance">@style/Look.TextAppearance.Widget.Toolbar.Subtitle</item>
+        <item name="minHeight">?attr/actionBarSize</item>
+        <item name="contentInsetStart">16dp</item>
+        <item name="titleMargin">4dp</item>
+        <item name="buttonGravity">top</item>
+    </style>
+    <style name="Look.Widget.Toolbar.Button.Navigation" parent="">
+        <item name="background">?attr/selectableItemBackgroundBorderless</item>
+        <item name="minWidth">56dp</item>
+        <item name="scaleType">center</item>
+    </style>
+    <style name="Look.Widget.TabWidget">
+        <item name="textAppearance">@style/Look.TextAppearance.Button</item>
+        <item name="gravity">fill_horizontal|center_vertical</item>
+    </style>
+</resources>

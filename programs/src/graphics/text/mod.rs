@@ -6,6 +6,7 @@
 //! them is even. Lines sit on whole pixels, which keeps them sharp. Mono text
 //! goes on a grid of whole pixels, so that terminals line up.
 
+mod cache;
 mod face;
 mod letters;
 mod lines;
@@ -29,6 +30,8 @@ pub enum Font {
     BoldSlanted,
 }
 
+/// The distance between the places where letters can start, in 1/64 pixels.
+const STEP: i32 = 16;
 /// How far slanted letters lean, in 1/64 of their height.
 const LEAN: i32 = 13;
 
@@ -541,8 +544,10 @@ impl Canvas<'_> {
             if left + 2 * i64::from(size) <= i64::from(clip.x) {
                 continue;
             }
-            // Both fit, as the pixels of the screen are not far from them.
-            let (start, left) = (start as i32, left as i32);
+            // Both fit, as the pixels of the screen are not far from them. A quarter of
+            // a pixel is exact enough, and lets the same letter look the same more often.
+            let start = (start as i32 + STEP / 2).div_euclid(STEP) * STEP;
+            let left = start >> 6;
             if let Some(width) = pen.cell
                 && lines::has(character)
             {
@@ -574,6 +579,20 @@ impl Canvas<'_> {
             let height = baseline.saturating_mul(64);
             for more in [0, extra] {
                 let origin = (start + more, height);
+                let looks = cache::Looks {
+                    outline: glyph.outline,
+                    size,
+                    units,
+                    place: origin.0 & 63,
+                    lean,
+                    contrast,
+                };
+                if self.write_letter(bounds, (origin.0 >> 6, baseline), &looks, color, alpha) {
+                    if extra == 0 {
+                        break;
+                    }
+                    continue;
+                }
                 let steps = Packed::new(glyph.outline, size, units, origin, true);
                 let steps = steps.map(move |step| step.leaned(height, lean));
                 outline::fill_within(self, bounds, steps, color, alpha, contrast);

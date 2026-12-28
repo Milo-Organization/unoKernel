@@ -190,6 +190,7 @@ unsafe fn start_devices(
             disk::init();
             unofs::init();
             clock::init();
+            power::saver::init();
             keyboard::init_layouts();
             sound::init();
             network::init(info.files.wifi_firmware);

@@ -31,6 +31,7 @@ use crate::process::task;
 use crate::util::random;
 use crate::util::sync::{SpinGuard, SpinLock};
 use core::net::Ipv4Addr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use packet::{ARP, EVERYONE, ICMP, IPV4, Packet, Received, TCP, UDP, checksum, u16_at};
 use sockets::Sockets;
 
@@ -141,7 +142,30 @@ pub unsafe fn init(wifi_firmware: Option<&[u8]>) {
 extern "sysv64" fn run() -> ! {
     loop {
         lock().update();
-        task::sleep(10);
+        if is_busy() {
+            task::sleep(1);
+        } else {
+            task::wait_for(Some(task::next_step(10)), is_busy);
+        }
+    }
+}
+
+/// Until then, in milliseconds, answers to what was sent last could come in.
+static BUSY_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether it is worth it to look for packets all the time. The cards do not say when
+/// they have one.
+fn is_busy() -> bool {
+    timer::milliseconds() < BUSY_UNTIL.load(Ordering::Relaxed)
+}
+
+/// Something was sent, or came in while an answer was missing.
+fn stay_busy() {
+    const PATIENCE: u64 = 100;
+    let was_busy = is_busy();
+    BUSY_UNTIL.store(timer::milliseconds() + PATIENCE, Ordering::Relaxed);
+    if !was_busy {
+        task::notify();
     }
 }
 
@@ -204,6 +228,10 @@ impl Network {
             let Some(length) = self.receive(&mut buffer) else {
                 break;
             };
+            // Others in the network send things all the time that nobody here waits for.
+            if is_busy() {
+                stay_busy();
+            }
             // Damaged and unknown packets are normal, and get ignored.
             let _ = self.handle(&buffer[..length]);
         }
@@ -238,6 +266,7 @@ impl Network {
     }
 
     fn send(&mut self, packet: &Packet) -> bool {
+        stay_busy();
         let card = self.card;
         let mut cards = self.cards.all_mut();
         let card = cards.find(|other| Some(other.address()) == card);
@@ -266,6 +295,7 @@ impl Network {
                 let place = (self.first_own + self.own_count) % MAX_OWN;
                 self.own_packets[place] = packet;
                 self.own_count += 1;
+                stay_busy();
             }
             return Ok(());
         }

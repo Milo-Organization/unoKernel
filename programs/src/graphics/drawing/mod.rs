@@ -1,6 +1,7 @@
 //! Draws rectangles, text and pictures into memory.
 
 use crate::font;
+use crate::rows::{self, Rounding};
 use core::ops::Range;
 
 // The paths also work when a test includes this file from another place.
@@ -157,9 +158,8 @@ impl<'a> Canvas<'a> {
     pub fn shade(&mut self, area: Area, color: u32, amount: u32) {
         let area = self.visible(&area);
         for y in area.y..area.bottom() {
-            for pixel in self.row(y, area.x..area.right()) {
-                *pixel = mix(*pixel, color, amount);
-            }
+            let row = self.row(y, area.x..area.right());
+            rows::mix_color(row, color, amount, Rounding::Down);
         }
     }
 
@@ -213,11 +213,7 @@ impl<'a> Canvas<'a> {
         for y in visible.y..visible.bottom() {
             let start = (y - area.y) as usize * stride + (visible.x - area.x) as usize;
             let row = self.row(y, visible.x..visible.right());
-            for (pixel, &color) in row.iter_mut().zip(from.get(start..).unwrap_or(&[])) {
-                let share = color >> 24;
-                // From 0..=255 to 0..=256.
-                *pixel = mix(*pixel, color, share + (share >> 7));
-            }
+            rows::mix_own_shares(row, from.get(start..).unwrap_or(&[]));
         }
     }
 

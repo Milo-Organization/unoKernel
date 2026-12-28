@@ -35,6 +35,7 @@ use crate::{
         mouse,
     },
     network::{self, sockets},
+    power,
     process::program,
     process::task,
 };
@@ -131,11 +132,36 @@ fn call(number: u64, [a, b, c, d]: [u64; 4]) -> Result<u64, Error> {
         },
         abi::POWER => {
             // SAFETY: there are no gaps between the fields.
-            unsafe { write_struct(a, &crate::power::state()) }
+            unsafe { write_struct(a, &power::state()) }
         }
+        abi::BATTERY => {
+            let info = power::battery::get(a).ok_or(Error::NotFound)?;
+            // SAFETY: there are no gaps between the fields.
+            unsafe { write_struct(b, &info) }
+        }
+        abi::POWER_HISTORY => {
+            let count = usize::try_from(b).map_err(|_| Error::BadArgument)?;
+            let samples = (0..count).map_while(power::history::get);
+            let mut place = 0;
+            for sample in samples {
+                let bytes = [sample.percent, sample.is_plugged_in];
+                write_memory(a.checked_add(place).ok_or(Error::BadAddress)?, &bytes)?;
+                place += bytes.len() as u64;
+            }
+            Ok(place / 2)
+        }
+        abi::POWER_SAVER => match a {
+            0 => Ok(power::saver::choice().to_code()),
+            1 => {
+                check_signed_in()?;
+                let choice = abi::PowerSaver::from_code(b).ok_or(Error::BadArgument)?;
+                power::saver::choose(choice).map(|()| 0)
+            }
+            _ => Err(Error::BadArgument),
+        },
         abi::REST => {
             check_in_charge()?;
-            crate::power::rest::start();
+            power::rest::start();
             task::give_way();
             Ok(0)
         }

@@ -1,0 +1,293 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What all themes have in common, and then the light and the dark one. The tool makes the public ones of these. -->
+<resources>
+    <style name="Look" parent="">
+        <item name="isLightTheme">true</item>
+        <item name="colorPrimary">?attr/lookSurface</item>
+        <item name="colorPrimaryDark">?attr/lookSurface</item>
+        <item name="colorSecondary">?attr/lookSecondaryContainer</item>
+        <item name="colorAccent">?attr/lookPrimary</item>
+        <item name="colorControlNormal">?attr/lookOnSurfaceQuiet</item>
+        <item name="colorControlActivated">?attr/lookPrimary</item>
+        <item name="colorButtonNormal">?attr/lookSecondaryContainer</item>
+        <item name="colorEdgeEffect">?attr/lookPrimary</item>
+        <item name="colorBackground">?attr/lookSurface</item>
+        <item name="colorBackgroundFloating">?attr/lookContainerHigh</item>
+        <item name="colorBackgroundCacheHint">@color/transparent</item>
+        <item name="colorForeground">?attr/lookOnSurface</item>
+        <item name="colorForegroundInverse">?attr/lookSurface</item>
+        <item name="colorFocusedHighlight">?attr/lookSecondaryContainer</item>
+        <item name="colorPressedHighlight">?attr/lookSecondaryContainer</item>
+        <item name="colorLongPressedHighlight">?attr/lookSecondaryContainer</item>
+        <item name="colorActivatedHighlight">?attr/lookSecondaryContainer</item>
+        <item name="colorMultiSelectHighlight">?attr/lookSecondaryContainer</item>
+        <item name="disabledAlpha">0.38</item>
+        <item name="primaryContentAlpha">1</item>
+        <item name="secondaryContentAlpha">0.8</item>
+        <item name="backgroundDimAmount">0.4</item>
+
+        <item name="textColor">@color/look_text</item>
+        <item name="textColorPrimary">@color/look_text</item>
+        <item name="textColorSecondary">@color/look_text_quiet</item>
+        <item name="textColorTertiary">@color/look_text_quiet</item>
+        <item name="textColorPrimaryInverse">?attr/lookSurface</item>
+        <item name="textColorSecondaryInverse">?attr/lookContainerHighest</item>
+        <item name="textColorTertiaryInverse">?attr/lookContainerHighest</item>
+        <item name="textColorPrimaryDisableOnly">@color/look_text</item>
+        <item name="textColorPrimaryNoDisable">?attr/lookOnSurface</item>
+        <item name="textColorSecondaryNoDisable">?attr/lookOnSurfaceQuiet</item>
+        <item name="textColorPrimaryInverseDisableOnly">?attr/lookSurface</item>
+        <item name="textColorHint">@color/look_hint</item>
+        <item name="textColorHintInverse">?attr/lookOutline</item>
+        <item name="textColorHighlight">@color/look_marked</item>
+        <item name="textColorHighlightInverse">@color/look_marked</item>
+        <item name="textColorLink">?attr/lookPrimary</item>
+        <item name="textColorLinkInverse">?attr/lookPrimaryContainer</item>
+        <item name="textColorAlertDialogListItem">@color/look_text</item>
+        <item name="textAppearance">@style/Look.TextAppearance</item>
+        <item name="textAppearanceInverse">@style/Look.TextAppearance</item>
+        <item name="textAppearanceLarge">@style/Look.TextAppearance.Large</item>
+        <item name="textAppearanceMedium">@style/Look.TextAppearance.Medium</item>
+        <item name="textAppearanceSmall">@style/Look.TextAppearance.Small</item>
+        <item name="textAppearanceLargeInverse">@style/Look.TextAppearance.Large</item>
+        <item name="textAppearanceMediumInverse">@style/Look.TextAppearance.Medium</item>
+        <item name="textAppearanceSmallInverse">@style/Look.TextAppearance.Small</item>
+        <item name="textAppearanceButton">@style/Look.TextAppearance.Button</item>
+        <item name="textAppearanceListItem">@style/Look.TextAppearance.Subhead</item>
+        <item name="textAppearanceListItemSmall">@style/Look.TextAppearance.Subhead</item>
+        <item name="textAppearanceListItemSecondary">@style/Look.TextAppearance.Body1</item>
+        <item name="textAppearanceLargePopupMenu">@style/Look.TextAppearance.Subhead</item>
+        <item name="textAppearanceSmallPopupMenu">@style/Look.TextAppearance.Body1</item>
+        <item name="textAppearancePopupMenuHeader">@style/Look.TextAppearance.Small</item>
+        <item name="textAppearanceSearchResultTitle">@style/Look.TextAppearance.Subhead</item>
+        <item name="textAppearanceSearchResultSubtitle">@style/Look.TextAppearance.Small</item>
+
+        <item name="windowBackground">?attr/lookSurface</item>
+        <item name="windowNoTitle">false</item>
+        <item name="windowActionBar">true</item>
+        <item name="windowActionBarOverlay">false</item>
+        <item name="windowActionModeOverlay">false</item>
+        <item name="windowFullscreen">false</item>
+        <item name="windowIsFloating">false</item>
+        <item name="windowIsTranslucent">false</item>
+        <item name="windowShowWallpaper">false</item>
+        <item name="windowSoftInputMode">adjustUnspecified</item>
+        <item name="windowCloseOnTouchOutside">false</item>
+        <item name="windowLightStatusBar">true</item>
+        <item name="windowDrawsSystemBarBackgrounds">true</item>
+        <item name="windowMinWidthMajor">@dimen/dialog_min_width_major</item>
+        <item name="windowMinWidthMinor">@dimen/dialog_min_width_minor</item>
+        <item name="statusBarColor">?attr/lookSurface</item>
+        <item name="navigationBarColor">?attr/lookSurface</item>
+
+        <item name="dialogTheme">?attr/alertDialogTheme</item>
+        <item name="alertDialogTheme">@style/Look.OnlyDialog</item>
+        <item name="alertDialogIcon">@drawable/look_warning</item>
+        <item name="dialogCornerRadius">28dp</item>
+        <item name="dialogPreferredPadding">24dp</item>
+        <item name="datePickerDialogTheme">?attr/alertDialogTheme</item>
+        <item name="timePickerDialogTheme">?attr/alertDialogTheme</item>
+        <item name="listDividerAlertDialog">@null</item>
+        <item name="popupTheme">@style/Look.Nothing</item>
+
+        <item name="actionBarSize">56dp</item>
+        <item name="actionBarStyle">@style/Look.Widget.ActionBar</item>
+        <item name="actionBarTheme">@style/Look.Nothing</item>
+        <item name="actionBarPopupTheme">@style/Look.Nothing</item>
+        <item name="actionBarWidgetTheme">@style/Look.Nothing</item>
+        <item name="actionBarItemBackground">?attr/selectableItemBackgroundBorderless</item>
+        <item name="actionBarTabStyle">@style/Look.Widget.TabWidget</item>
+        <item name="actionButtonStyle">@style/Look.Widget.ActionButton</item>
+        <item name="actionOverflowButtonStyle">@style/Look.Widget.ActionButton</item>
+        <item name="actionMenuTextColor">?attr/lookPrimary</item>
+        <item name="actionMenuTextAppearance">@style/Look.TextAppearance.Button</item>
+        <item name="actionModeBackground">?attr/lookContainer</item>
+        <item name="actionModeCloseDrawable">@drawable/look_back</item>
+        <item name="actionModeStyle">@style/Look.Widget.ActionBar</item>
+        <item name="homeAsUpIndicator">@drawable/look_back</item>
+        <item name="toolbarStyle">@style/Look.Widget.Toolbar</item>
+
+        <item name="buttonStyle">@style/Look.Widget.Button</item>
+        <item name="buttonStyleSmall">@style/Look.Widget.Button.Small</item>
+        <item name="buttonStyleInset">@style/Look.Widget.Button</item>
+        <item name="buttonStyleToggle">@style/Look.Widget.Button.Toggle</item>
+        <item name="borderlessButtonStyle">@style/Look.Widget.Button.Borderless</item>
+        <item name="buttonBarStyle">@style/Look.Widget.ButtonBar</item>
+        <item name="buttonBarButtonStyle">@style/Look.Widget.Button.Borderless.Colored</item>
+        <item name="buttonBarPositiveButtonStyle">@style/Look.Widget.Button.Borderless.Colored</item>
+        <item name="buttonBarNegativeButtonStyle">@style/Look.Widget.Button.Borderless.Colored</item>
+        <item name="buttonBarNeutralButtonStyle">@style/Look.Widget.Button.Borderless.Colored</item>
+        <item name="segmentedButtonStyle">@style/Look.Widget.Button.Borderless</item>
+        <item name="imageButtonStyle">@style/Look.Widget.ImageButton</item>
+        <item name="textViewStyle">@style/Look.Widget.TextView</item>
+        <item name="checkedTextViewStyle">@style/Look.Widget.TextView</item>
+        <item name="editTextStyle">@style/Look.Widget.EditText</item>
+        <item name="autoCompleteTextViewStyle">@style/Look.Widget.EditText</item>
+        <item name="editTextBackground">@drawable/look_field</item>
+        <item name="editTextColor">@color/look_text</item>
+        <item name="checkboxStyle">@style/Look.Widget.CompoundButton.CheckBox</item>
+        <item name="radioButtonStyle">@style/Look.Widget.CompoundButton.RadioButton</item>
+        <item name="starStyle">@style/Look.Widget.CompoundButton.Star</item>
+        <item name="switchStyle">@style/Look.Widget.CompoundButton.Switch</item>
+        <item name="listChoiceIndicatorMultiple">@drawable/look_check</item>
+        <item name="listChoiceIndicatorSingle">@drawable/look_radio</item>
+        <item name="listViewStyle">@style/Look.Widget.ListView</item>
+        <item name="listViewWhiteStyle">@style/Look.Widget.ListView</item>
+        <item name="expandableListViewStyle">@style/Look.Widget.ListView</item>
+        <item name="dropDownListViewStyle">@style/Look.Widget.ListView.DropDown</item>
+        <item name="gridViewStyle">@style/Look.Widget.GridView</item>
+        <item name="absListViewStyle">@style/Look.Widget.GridView</item>
+        <item name="listDivider">@drawable/look_line</item>
+        <item name="dividerHorizontal">@drawable/look_line</item>
+        <item name="dividerVertical">@drawable/look_line</item>
+        <item name="listSeparatorTextViewStyle">@style/Look.Widget.TextView.ListSeparator</item>
+        <item name="listPreferredItemHeight">64dp</item>
+        <item name="listPreferredItemHeightSmall">48dp</item>
+        <item name="listPreferredItemHeightLarge">80dp</item>
+        <item name="listPreferredItemPaddingLeft">16dp</item>
+        <item name="listPreferredItemPaddingRight">16dp</item>
+        <item name="listPreferredItemPaddingStart">16dp</item>
+        <item name="listPreferredItemPaddingEnd">16dp</item>
+        <item name="selectableItemBackground">@drawable/look_touch</item>
+        <item name="selectableItemBackgroundBorderless">@drawable/look_touch_round</item>
+        <item name="activatedBackgroundIndicator">@drawable/look_activated</item>
+        <item name="progressBarStyle">@style/Look.Widget.ProgressBar</item>
+        <item name="progressBarStyleHorizontal">@style/Look.Widget.ProgressBar.Horizontal</item>
+        <item name="progressBarStyleLarge">@style/Look.Widget.ProgressBar.Large</item>
+        <item name="progressBarStyleSmall">@style/Look.Widget.ProgressBar.Small</item>
+        <item name="progressBarStyleSmallTitle">@style/Look.Widget.ProgressBar.Small</item>
+        <item name="progressBarStyleInverse">@style/Look.Widget.ProgressBar</item>
+        <item name="progressBarStyleSmallInverse">@style/Look.Widget.ProgressBar.Small</item>
+        <item name="progressBarStyleLargeInverse">@style/Look.Widget.ProgressBar.Large</item>
+        <item name="seekBarStyle">@style/Look.Widget.SeekBar</item>
+        <item name="ratingBarStyle">@style/Look.Widget.RatingBar</item>
+        <item name="ratingBarStyleSmall">@style/Look.Widget.RatingBar.Small</item>
+        <item name="ratingBarStyleIndicator">@style/Look.Widget.RatingBar.Small</item>
+        <item name="spinnerStyle">@style/Look.Widget.Spinner</item>
+        <item name="actionDropDownStyle">@style/Look.Widget.Spinner</item>
+        <item name="spinnerItemStyle">@style/Look.Widget.TextView.SpinnerItem</item>
+        <item name="spinnerDropDownItemStyle">@style/Look.Widget.DropDownItem.Spinner</item>
+        <item name="dropDownItemStyle">@style/Look.Widget.DropDownItem</item>
+        <item name="dropDownSpinnerStyle">@style/Look.Widget.Spinner</item>
+        <item name="popupMenuStyle">@style/Look.Widget.PopupMenu</item>
+        <item name="popupWindowStyle">@style/Look.Widget.PopupWindow</item>
+        <item name="listPopupWindowStyle">@style/Look.Widget.PopupMenu</item>
+        <item name="contextPopupMenuStyle">@style/Look.Widget.PopupMenu</item>
+        <item name="panelBackground">@drawable/look_popup</item>
+        <item name="tabWidgetStyle">@style/Look.Widget.TabWidget</item>
+        <item name="scrollViewStyle">@style/Look.Widget.ScrollView</item>
+        <item name="horizontalScrollViewStyle">@style/Look.Widget.ScrollView</item>
+        <item name="searchViewStyle">@style/Look.Nothing</item>
+        <item name="numberPickerStyle">@style/Look.Nothing</item>
+        <item name="datePickerStyle">@style/Look.Nothing</item>
+        <item name="timePickerStyle">@style/Look.Nothing</item>
+        <item name="calendarViewStyle">@style/Look.Nothing</item>
+        <item name="webViewStyle">@style/Look.Nothing</item>
+        <item name="preferenceCategoryStyle">@style/Look.Widget.TextView.ListSeparator</item>
+        <item name="scrollbarSize">8dp</item>
+        <item name="scrollbarThumbVertical">@drawable/look_scroll</item>
+        <item name="scrollbarThumbHorizontal">@drawable/look_scroll</item>
+        <item name="scrollbarFadeDuration">250</item>
+        <item name="scrollbarDefaultDelayBeforeFade">400</item>
+    </style>
+
+    <style name="Look.Light">
+        <item name="isLightTheme">true</item>
+        <item name="lookPrimary">@color/light_primary</item>
+        <item name="lookOnPrimary">@color/light_on_primary</item>
+        <item name="lookPrimaryContainer">@color/light_primary_container</item>
+        <item name="lookOnPrimaryContainer">@color/light_on_primary_container</item>
+        <item name="lookSecondaryContainer">@color/light_secondary_container</item>
+        <item name="lookOnSecondaryContainer">@color/light_on_secondary_container</item>
+        <item name="colorError">@color/light_error</item>
+        <item name="lookSurface">@color/light_surface</item>
+        <item name="lookContainerLow">@color/light_container_low</item>
+        <item name="lookContainer">@color/light_container</item>
+        <item name="lookContainerHigh">@color/light_container_high</item>
+        <item name="lookContainerHighest">@color/light_container_highest</item>
+        <item name="lookOnSurface">@color/light_on_surface</item>
+        <item name="lookOnSurfaceQuiet">@color/light_on_surface_quiet</item>
+        <item name="lookOutline">@color/light_outline</item>
+        <item name="colorControlHighlight">#1F000000</item>
+    </style>
+    <style name="Look.Dark">
+        <item name="isLightTheme">false</item>
+        <item name="windowLightStatusBar">false</item>
+        <item name="lookPrimary">@color/dark_primary</item>
+        <item name="lookOnPrimary">@color/dark_on_primary</item>
+        <item name="lookPrimaryContainer">@color/dark_primary_container</item>
+        <item name="lookOnPrimaryContainer">@color/dark_on_primary_container</item>
+        <item name="lookSecondaryContainer">@color/dark_secondary_container</item>
+        <item name="lookOnSecondaryContainer">@color/dark_on_secondary_container</item>
+        <item name="colorError">@color/dark_error</item>
+        <item name="lookSurface">@color/dark_surface</item>
+        <item name="lookContainerLow">@color/dark_container_low</item>
+        <item name="lookContainer">@color/dark_container</item>
+        <item name="lookContainerHigh">@color/dark_container_high</item>
+        <item name="lookContainerHighest">@color/dark_container_highest</item>
+        <item name="lookOnSurface">@color/dark_on_surface</item>
+        <item name="lookOnSurfaceQuiet">@color/dark_on_surface_quiet</item>
+        <item name="lookOutline">@color/dark_outline</item>
+        <item name="colorControlHighlight">#33FFFFFF</item>
+    </style>
+    <style name="Look.Follow" parent="Look.Light" />
+
+    <style name="Look.OnlyDialog" parent="">
+        <item name="isDialog">true</item>
+        <item name="windowBackground">@drawable/look_dialog</item>
+        <item name="windowIsFloating">true</item>
+        <item name="windowNoTitle">true</item>
+        <item name="windowActionBar">false</item>
+        <item name="windowCloseOnTouchOutside">true</item>
+        <item name="colorBackground">?attr/lookContainerHigh</item>
+    </style>
+    <style name="Look.Light.Dialog">
+        <item name="isDialog">true</item>
+        <item name="windowBackground">@drawable/look_dialog</item>
+        <item name="windowIsFloating">true</item>
+        <item name="windowActionBar">false</item>
+        <item name="windowCloseOnTouchOutside">true</item>
+        <item name="colorBackground">?attr/lookContainerHigh</item>
+    </style>
+    <style name="Look.Dark.Dialog">
+        <item name="isDialog">true</item>
+        <item name="windowBackground">@drawable/look_dialog</item>
+        <item name="windowIsFloating">true</item>
+        <item name="windowActionBar">false</item>
+        <item name="windowCloseOnTouchOutside">true</item>
+        <item name="colorBackground">?attr/lookContainerHigh</item>
+    </style>
+    <style name="Look.Follow.Dialog" parent="Look.Light.Dialog" />
+    <style name="Look.Light.Alert" parent="Look.Light.Dialog">
+        <item name="windowNoTitle">true</item>
+    </style>
+    <style name="Look.Dark.Alert" parent="Look.Dark.Dialog">
+        <item name="windowNoTitle">true</item>
+    </style>
+    <style name="Look.Follow.Alert" parent="Look.Light.Alert" />
+    <style name="Look.Nothing" parent="" />
+
+    <style name="ThemeOverlay" parent="" />
+    <style name="ThemeOverlay.Material" parent="" />
+    <style name="ThemeOverlay.Material.ActionBar" parent="" />
+    <style name="ThemeOverlay.Material.Light" parent="">
+        <item name="lookOnSurface">@color/light_on_surface</item>
+        <item name="lookOnSurfaceQuiet">@color/light_on_surface_quiet</item>
+        <item name="lookSurface">@color/light_surface</item>
+        <item name="lookContainerHigh">@color/light_container_high</item>
+        <item name="lookPrimary">@color/light_primary</item>
+        <item name="isLightTheme">true</item>
+    </style>
+    <style name="ThemeOverlay.Material.Dark" parent="">
+        <item name="lookOnSurface">@color/dark_on_surface</item>
+        <item name="lookOnSurfaceQuiet">@color/dark_on_surface_quiet</item>
+        <item name="lookSurface">@color/dark_surface</item>
+        <item name="lookContainerHigh">@color/dark_container_high</item>
+        <item name="lookPrimary">@color/dark_primary</item>
+        <item name="isLightTheme">false</item>
+    </style>
+    <style name="ThemeOverlay.Material.Dark.ActionBar" parent="ThemeOverlay.Material.Dark" />
+    <style name="ThemeOverlay.Material.Dialog" parent="Look.OnlyDialog" />
+    <style name="ThemeOverlay.Material.Dialog.Alert" parent="Look.OnlyDialog" />
+    <style name="ThemeOverlay.DeviceDefault.Accent.DayNight" parent="" />
+</resources>

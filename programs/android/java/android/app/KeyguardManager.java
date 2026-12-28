@@ -1,0 +1,19 @@
+package android.app;
+
+public class KeyguardManager {
+    public boolean isKeyguardLocked() {
+        return false;
+    }
+
+    public boolean isKeyguardSecure() {
+        return false;
+    }
+
+    public boolean isDeviceLocked() {
+        return false;
+    }
+
+    public boolean isDeviceSecure() {
+        return false;
+    }
+}

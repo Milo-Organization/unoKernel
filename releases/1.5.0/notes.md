@@ -11,9 +11,11 @@ This is still an early version for developers. It has never run on real hardware
 - **USB sticks and SD cards** with FAT or exFAT open in `/drives`. exFAT can only be read. There is a new driver for SD card readers, by @eggdogo.
 - **An installer.** `setup` puts the kernel on a built-in disk, next to other systems. It only uses space that belongs to no partition.
 - **Python.** `python` runs programs in Python. It is written from scratch for this kernel, with about 70 of the common modules.
+- **Android apps.** The kernel starts `.apk` files like other programs. A new runtime, written from scratch, runs their code and draws their screens, without a copy of Android. Simple apps work, but no apps yet that need Google Play services, Jetpack Compose or code for ARM processors.
 - **Tailscale.** `tailscale up` connects the device to your Tailscale network.
 - **Secure connections.** Programs can use TLS 1.3, and `fetch` knows `https://`.
-- **Laptops.** The kernel shows the battery, reacts to the power button and the lid, and has a light sleep. There are drivers for precision touchpads and for the Intel AX200 Wi-Fi card.
+- **Laptops.** The settings have a page for the battery: how long it lasts, the last day, and how worn it is. A power saver turns on by itself at 20%, and an empty battery turns the device off before anything breaks. The kernel reacts to the power button and the lid, and has a light sleep. There are drivers for precision touchpads and for the Intel AX200 Wi-Fi card.
+- **Speed.** Text, soft shapes, copying memory and numbers with a point use the vector registers of the processor, which makes them several times faster. Programs wake up on the millisecond instead of with the next tick, answers from the network arrive sooner, and processors sleep longer when there is nothing to do.
 - **Typing.** There are 44 keyboard layouts, also for Cyrillic, Greek, Hebrew, Arabic, Persian, Thai, Armenian and Georgian letters. Windows+Space goes from one to another.
 - **Languages.** Windows show text in most languages of Europe, and in Chinese, Japanese, Korean, Arabic, Persian, Hebrew, Thai, Vietnamese and more. Hebrew and Arabic go from right to left.
 

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Attributes that only our own themes have. -->
+<resources>
+    <attr name="lookPrimary" format="color" />
+    <attr name="lookOnPrimary" format="color" />
+    <attr name="lookPrimaryContainer" format="color" />
+    <attr name="lookOnPrimaryContainer" format="color" />
+    <attr name="lookSecondaryContainer" format="color" />
+    <attr name="lookOnSecondaryContainer" format="color" />
+    <attr name="lookSurface" format="color" />
+    <attr name="lookContainerLow" format="color" />
+    <attr name="lookContainer" format="color" />
+    <attr name="lookContainerHigh" format="color" />
+    <attr name="lookContainerHighest" format="color" />
+    <attr name="lookOnSurface" format="color" />
+    <attr name="lookOnSurfaceQuiet" format="color" />
+    <attr name="lookOutline" format="color" />
+    <attr name="isDialog" format="boolean" />
+</resources>

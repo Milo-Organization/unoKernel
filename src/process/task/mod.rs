@@ -35,7 +35,7 @@ use crate::storage::unofs::Path;
 use crate::users::User;
 use crate::util::sync::SpinLock;
 use crate::util::text::Text;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -162,6 +162,8 @@ type Tasks = [Task; MAX_TASKS];
 static TASKS: SpinLock<Tasks> = SpinLock::new([const { Task::FREE }; MAX_TASKS]);
 /// Stands for the place in `TASKS` when a processor has nothing to do.
 pub const NONE: usize = usize::MAX;
+/// No task has a place from this one on. Looking at all of them would take longer.
+static USED_PLACES: AtomicUsize = AtomicUsize::new(1);
 static LAST_ID: AtomicU64 = AtomicU64::new(0);
 /// Grows whenever something happens that a task could be waiting for.
 static EVENTS: AtomicU64 = AtomicU64::new(0);
@@ -211,17 +213,43 @@ fn is_program(tasks: &Tasks, place: usize) -> bool {
     tasks[tasks[place].leader].program.is_some()
 }
 
-/// The next task that can run, if there is one, and whether there are more. They
-/// take turns.
-fn find_next(current: usize) -> (Option<usize>, bool) {
+/// What a processor could do next.
+#[derive(Default)]
+struct Next {
+    task: Option<usize>,
+    /// There are other tasks that can run.
+    has_more: bool,
+    /// When the next task wants to go on that waits now.
+    until: Option<u64>,
+}
+
+/// Finds the next task that can run. They take turns.
+fn find_next(current: usize) -> Next {
     let tasks = TASKS.lock();
     let now = timer::milliseconds();
     let is_resting = rest::is_resting();
+    let count = USED_PLACES.load(Ordering::Relaxed);
     let first = if current == NONE { 0 } else { current + 1 };
-    let mut ready = (0..MAX_TASKS)
-        .map(|i| (first + i) % MAX_TASKS)
-        .filter(|&place| tasks[place].can_run(now) && !(is_resting && is_program(&tasks, place)));
-    (ready.next(), ready.next().is_some())
+    let mut next = Next::default();
+    for place in (0..count).map(|i| (first + i) % count) {
+        let task = &tasks[place];
+        if matches!(task.state, State::Free) || is_resting && is_program(&tasks, place) {
+            continue;
+        }
+        if task.can_run(now) {
+            next.has_more = next.task.is_some();
+            if next.has_more {
+                break;
+            }
+            next.task = Some(place);
+        } else if let State::Waiting {
+            until: Some(until), ..
+        } = task.state
+        {
+            next.until = Some(next.until.map_or(until, |other| other.min(until)));
+        }
+    }
+    next
 }
 
 /// Goes on with the next task that can run, which can also be the one that calls
@@ -229,18 +257,21 @@ fn find_next(current: usize) -> (Option<usize>, bool) {
 fn switch_away() {
     context::without_interrupts(|| {
         let current = current();
-        let (next, has_more) = find_next(current);
-        if has_more {
+        let next = find_next(current);
+        if next.has_more {
             processors::wake_one();
         }
-        if next == Some(current) {
+        if next.task.is_some() {
+            timer::set_alarm(next.until, false);
+        }
+        if next.task == Some(current) {
             count_time(&mut TASKS.lock(), current);
             set_running(current);
             // Nothing else has to run here, but others may be waiting for the
             // kernel.
             processors::share_kernel();
         } else {
-            switch_to(next);
+            switch_to(next.task);
         }
     });
 }
@@ -321,13 +352,14 @@ pub extern "sysv64" fn idle() -> ! {
     cpu::disable_interrupts();
     loop {
         processors::set_idle(true);
-        let (next, has_more) = find_next(NONE);
-        if next.is_some() {
+        let next = find_next(NONE);
+        timer::set_alarm(next.until, next.task.is_none());
+        if next.task.is_some() {
             processors::set_idle(false);
-            if has_more {
+            if next.has_more {
                 processors::wake_one();
             }
-            switch_to(next);
+            switch_to(next.task);
         } else {
             processors::leave_kernel();
             // SAFETY: tasks only run once interrupts work.
@@ -411,6 +443,12 @@ pub fn wake(physical: u64, count: u64) -> u64 {
 pub fn sleep(milliseconds: u64) {
     let until = timer::milliseconds().saturating_add(milliseconds);
     wait_for(Some(until), || false);
+}
+
+/// The time, in milliseconds, of the next step for tasks that look after a device again
+/// and again. They share these, so that a processor wakes up once for all of them.
+pub fn next_step(milliseconds: u64) -> u64 {
+    (timer::milliseconds() / milliseconds + 1) * milliseconds
 }
 
 /// Waits for a device that does not send interrupts. Returns whether `done` came

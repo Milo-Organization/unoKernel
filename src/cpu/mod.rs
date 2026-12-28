@@ -9,6 +9,7 @@ pub mod port;
 pub mod processors;
 mod registers;
 mod segments;
+pub mod speed;
 pub mod timer;
 
 pub use exceptions::Frame;

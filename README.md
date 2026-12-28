@@ -15,7 +15,7 @@ Early days, but unoKernel boots to a command prompt and runs programs. So far it
 - catch CPU exceptions and report what went wrong
 - keep track of free physical memory and hand it out in 4 KiB frames
 - run on its own page tables, which stop code from being changed, data from being executed, and stacks from overflowing unnoticed
-- keep time with a timer interrupt, 100 times per second
+- keep time, wake up programs on the millisecond, and let processors sleep when there is nothing to do
 - take input from USB and PS/2 keyboards and mice. USB ones also work behind hubs, and can be plugged in later
 - run programs that are separate from the kernel, each with its own memory, so that one that crashes does not take anything else with it
 - use all cores of the processor, so that programs really run at the same time
@@ -88,6 +88,7 @@ Type these after `uno:`. Capital letters do not matter in the name of a command.
 | `network` | Show network cards and addresses |
 | `lookup {name}` | Find the address of a name, such as `example.com` |
 | `ping {address}` | Check if another device answers |
+| `battery` | Show the battery and the lid of a laptop |
 | `autostart` | Show what runs when the kernel starts |
 | `memory` | Show how much memory is in use |
 | `uptime` | Show how long the kernel has been running |
@@ -145,6 +146,7 @@ Programs are files in the `programs` folder of the disk that the kernel starts f
 | `tune` | Play a short tune |
 | `fetch {address} {file}` | Get a page or file from the web, and show it or put it in a file. Secure with `https://` before it |
 | `serve {port}` | Let other devices see the files in the current folder with a web browser |
+| `android {app}` | Open an Android app. See [Android apps](#android-apps) |
 | `python {file}` | Run a program written in Python, or let you type one. See [Python](#python) |
 
 To write your own in Rust, make a new project with this in `Cargo.toml`:
@@ -194,6 +196,25 @@ This is not the usual Python but a new one, written for this kernel after the la
 - No `subprocess`, `asyncio`, `sqlite3` or `tkinter`.
 - A `Thread` runs from start to end as soon as it starts, not at the same time as others.
 - `zlib` and `gzip` can unpack everything, but do not make data smaller.
+
+### Android apps
+
+The kernel starts Android apps like its own programs: `run notes.apk` opens one in a window, as long as a desktop runs. `run android manage notes.apk` installs an app for the user who has signed in, and `run android manage` shows the installed ones. Files offers to install an app when you open an `.apk` file.
+
+There is no copy of Android in here. The program `android` reads the file, runs its code, and draws its screens with the colors of the desktop. It is written from scratch, and so are the classes of Android that apps find on it. Only their names are the same.
+
+Every app is a program of its own. It only gets to see its own folder in `Apps`, and you can take the network, sound or files from it as from other programs. This keeps ordinary apps in their place, but it has not been tested against apps that try to break out. Only install those that you trust.
+
+So far, this is for simple apps with the usual buttons, lists, menus and dialogs. When you install an app, you see whether it needs something that is not there. These parts are missing:
+
+- code for ARM processors, as in most big apps and games, and Jetpack Compose
+- Google Play services
+- connections to the internet, databases, sound, video, the camera and Bluetooth
+- pictures in JPEG and WebP, and fonts that apps bring along
+- notifications outside of the app's own window
+- a check that an update comes from the same people as the app
+
+The Java classes and the resources are in `programs/android`. After a change there, `python tools/make-android.py` packs them into `programs/assets/android.apk`. It needs a JDK and the Android SDK, but nothing else here does.
 
 ### Tailscale
 
@@ -321,6 +342,14 @@ The kernel gets its address from the router (DHCP), and picks one by itself if t
 
 Programs can make a connection secure with `uno::tls`, which is TLS 1.3. The server has to prove its name with a certificate, and `programs/assets/roots.bin` has everyone who may vouch for it. Servers that only know TLS 1.2 or older do not work, and nothing tells the kernel when someone takes a certificate back early. The clock of the device has to be right. To update the list, get `cacert.pem` from [curl](https://curl.se/docs/caextract.html) and run `python tools/make-roots.py cacert.pem`. This encryption is new, and no expert has looked at it yet.
 
+### Battery
+
+The kernel reads the battery of a laptop through ACPI: how full it is, how much power goes in or out, how long that lasts, and how much of its first size is left. Two batteries count as one. The page "Battery" in the settings program shows this, with a line of the last day.
+
+The power saver makes the processors slower and the desktop simpler. It turns on by itself at 20%, and the page can change that. The kernel remembers the choice in `/power.txt` on its partition. At 2%, the kernel stops all programs and turns the device off, so that the files are safe. What is not in a file is lost then.
+
+So far, only simulated batteries have tested this.
+
 ### Resting
 
 When the lid closes, or a program asks for it, the screen gets black, all programs stop where they are, and the timers slow down. Opening the lid, a key, a button of the mouse or the power button goes on at once. While the lid is closed, only the power button does. If the battery falls to 4% in the meantime, the kernel turns the device off, and what is not in a file is lost.
@@ -346,6 +375,7 @@ Programs run on all threads at the same time. The kernel itself runs on one at a
 | `src/main.rs` | Startup, self tests and the panic handler |
 | `src/shell/` | The prompt and its commands |
 | `src/boot/` | Starts from the firmware, takes over from it, and reads what it says about the hardware |
+| `src/power/` | The battery, the power saver, the lid, and turning the device off |
 | `src/cpu/` | All processors, page tables, segments, exceptions, interrupts, the timer and I/O ports |
 | `src/memory/` | Hands out physical memory |
 | `src/process/` | Loads programs, lets them take turns, and answers their system calls |
@@ -369,7 +399,10 @@ Programs run on all threads at the same time. The kernel itself runs on one at a
 | `shared/src/` | What the kernel and programs both use: checksums, encryption, the calendar and PNG pictures |
 | `assets/` | The logo, and pictures for the self tests |
 | `programs/` | The library for programs, and the programs themselves |
+| `programs/src/processor/` | What programs do most, written for the processor: copying memory, mixing pixels, and numbers with a point |
 | `programs/src/bin/python/` | Python, with the modules that are written in Python in `library/` |
+| `programs/src/bin/android/` | Runs Android apps |
+| `programs/android/` | The classes and resources that Android apps find on every device |
 | `programs/src/bin/tailscale/` | The client for Tailscale networks |
 | `tools/run.ps1`, `tools/disk.ps1` | Build the kernel and boot it in QEMU |
 

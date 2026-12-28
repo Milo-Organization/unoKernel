@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Look.Follow" parent="Look.Dark" />
+    <style name="Look.Follow.Dialog" parent="Look.Dark.Dialog" />
+    <style name="Look.Follow.Alert" parent="Look.Dark.Alert" />
+</resources>

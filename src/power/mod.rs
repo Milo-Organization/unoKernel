@@ -5,13 +5,16 @@
 //! gets to see what it found out last.
 
 pub mod aml;
+pub mod battery;
 mod controller;
 mod hardware;
+pub mod history;
 mod resources;
 pub mod rest;
+pub mod saver;
 mod touchpad;
 
-use crate::abi::PowerInfo;
+use crate::abi::{BatteryInfo, PowerInfo};
 use crate::boot::acpi::{Hardware, PowerRegisters};
 use crate::cpu::{port, timer};
 use crate::drivers::i2c;
@@ -21,7 +24,8 @@ use crate::println;
 use crate::process::task;
 use crate::util::sync::SpinLock;
 use crate::util::text::Text;
-use aml::{Kind, Machine, Memory, Node, NodeId, Problem, ROOT, SLOTS, Value};
+use aml::{Kind, Machine, Memory, Node, NodeId, ROOT, SLOTS, Value};
+use battery::Rates;
 use controller::Controller;
 use core::fmt::Write;
 use hardware::KernelHardware;
@@ -40,7 +44,11 @@ static START: SpinLock<Option<(Firmware, Option<PowerRegisters>)>> = SpinLock::n
 
 /// What the last look at everything has shown.
 pub fn state() -> PowerInfo {
-    *STATE.lock()
+    let mut info = *STATE.lock();
+    if saver::is_saving() {
+        info.state |= PowerInfo::SAVING;
+    }
+    info
 }
 
 /// Reads the programs in the tables, and starts the task that runs them.
@@ -123,13 +131,12 @@ fn read_programs(system: &Hardware) -> Result<Firmware, &'static str> {
     Ok(firmware)
 }
 
-const MAX_BATTERIES: usize = 4;
-
 /// The devices that matter here.
 #[derive(Default)]
 struct Devices {
     controller: Option<NodeId>,
-    batteries: [Option<NodeId>; MAX_BATTERIES],
+    batteries: [Option<NodeId>; battery::MOST],
+    chargers: [Option<NodeId>; battery::MOST],
     lid: Option<NodeId>,
 }
 
@@ -154,6 +161,7 @@ extern "sysv64" fn run() -> ! {
         unsafe { i2c::start(touchpads) };
     }
     let mut events = GeneralEvents::new(&mut firmware);
+    let mut rates = Rates::default();
     let mut next_look = 0;
     loop {
         if let Some(registers) = &registers {
@@ -172,18 +180,20 @@ extern "sysv64" fn run() -> ! {
         let now = timer::milliseconds();
         let info = if has_changed || now >= next_look {
             next_look = now + BETWEEN_LOOKS;
-            Some(look(&mut firmware, &devices))
+            Some(look(&mut firmware, &devices, &mut rates))
         } else {
             None
         };
         if let Some(info) = info {
+            history::follow(&info, now);
+            saver::follow(&info);
             let old = core::mem::replace(&mut *STATE.lock(), info);
             if old != info {
                 rest::follow(&old, &info);
                 task::notify();
             }
         }
-        task::sleep(PAUSE);
+        task::wait_for(Some(task::next_step(PAUSE)), || false);
     }
 }
 
@@ -264,10 +274,15 @@ fn start_devices(firmware: &mut Firmware) -> Devices {
     allow_registers(firmware, true);
 
     let mut batteries = devices.batteries.iter_mut();
+    let mut chargers = devices.chargers.iter_mut();
     for id in firmware.all() {
         if firmware.is_device(id, "PNP0C0A") {
             if let Some(battery) = batteries.next() {
                 *battery = Some(id);
+            }
+        } else if firmware.is_device(id, "ACPI0003") {
+            if let Some(charger) = chargers.next() {
+                *charger = Some(id);
             }
         } else if firmware.is_device(id, "PNP0C0D") {
             devices.lid = Some(id);
@@ -422,22 +437,8 @@ fn handle_event(firmware: &mut Firmware, port: u16, bit: u8, number: usize) {
     }
 }
 
-/// Numbers from a battery, all in the same unit.
-#[derive(Clone, Copy, Default)]
-struct Battery {
-    is_charging: bool,
-    is_discharging: bool,
-    full: u64,
-    left: u64,
-    rate: u64,
-}
-
-fn look(firmware: &mut Firmware, devices: &Devices) -> PowerInfo {
-    let mut batteries = [None; MAX_BATTERIES];
-    for (battery, id) in batteries.iter_mut().zip(devices.batteries) {
-        *battery = id.and_then(|id| look_at_battery(firmware, id));
-    }
-    let mut info = combine(batteries.into_iter().flatten());
+fn look(firmware: &mut Firmware, devices: &Devices, rates: &mut Rates) -> PowerInfo {
+    let mut info = battery::look(firmware, &devices.batteries, &devices.chargers, rates);
     if let Some(lid) = devices.lid
         && let Ok(is_open) = firmware.get_integer(lid, "_LID")
     {
@@ -449,61 +450,24 @@ fn look(firmware: &mut Firmware, devices: &Devices) -> PowerInfo {
     info
 }
 
-fn look_at_battery(firmware: &mut Firmware, id: NodeId) -> Option<Battery> {
-    const IS_THERE: u64 = 1 << 4;
-    const UNKNOWN: u64 = u32::MAX as u64;
-    const DISCHARGING: u64 = 1 << 0;
-    const CHARGING: u64 = 1 << 1;
-
-    if firmware.get_integer(id, "_STA").ok()? & IS_THERE == 0 {
-        return None;
+/// Shows what is known about one battery.
+fn print_battery(number: usize, battery: &BatteryInfo) {
+    crate::print!("  {number}: {} {}", battery.maker(), battery.model());
+    if battery.full > 0 {
+        let (left, full) = (battery.left / 1000, battery.full / 1000);
+        crate::print!(", {left} of {full} Wh");
     }
-    // The newer list has one more number in front.
-    let (list, first) = match firmware.get(id, "_BIX") {
-        Err(Problem::NotFound) => (firmware.get(id, "_BIF").ok()?, 0),
-        list => (list.ok()?, 1),
-    };
-    let new = firmware.integer_in(list, first + 1).ok()? & UNKNOWN;
-    let last = firmware.integer_in(list, first + 2).ok()? & UNKNOWN;
-    let list = firmware.get(id, "_BST").ok()?;
-    let [state, rate, left] = [0, 1, 2].map(|place| firmware.integer_in(list, place));
-    let known = |number: u64| Some(number & UNKNOWN).filter(|&n| n != UNKNOWN);
-    let state = state.ok()?;
-    Some(Battery {
-        is_charging: state & CHARGING != 0,
-        is_discharging: state & DISCHARGING != 0,
-        full: known(last).filter(|&full| full > 0).or(known(new))?,
-        left: known(left.ok()?)?,
-        rate: known(rate.ok()?).unwrap_or(0),
-    })
-}
-
-fn combine(batteries: impl Iterator<Item = Battery>) -> PowerInfo {
-    let mut sum = Battery::default();
-    let mut info = PowerInfo::default();
-    for battery in batteries {
-        info.state |= PowerInfo::HAS_BATTERY;
-        sum.is_charging |= battery.is_charging;
-        sum.is_discharging |= battery.is_discharging;
-        sum.full += battery.full;
-        sum.left += battery.left.min(battery.full);
-        sum.rate += battery.rate;
+    if battery.rate > 0 {
+        let (watts, rest) = (battery.rate / 1000, battery.rate % 1000 / 100);
+        crate::print!(", {watts}.{rest} W");
     }
-    if sum.full == 0 {
-        return info;
+    if battery.health > 0 {
+        crate::print!(", health {}%", battery.health);
     }
-    info.percent = ((sum.left * 100 + sum.full / 2) / sum.full) as u32;
-    let missing = if sum.is_discharging {
-        info.state |= PowerInfo::DISCHARGING;
-        sum.left
-    } else if sum.is_charging {
-        info.state |= PowerInfo::CHARGING;
-        sum.full - sum.left
-    } else {
-        0
-    };
-    info.minutes = (missing * 60).checked_div(sum.rate).unwrap_or(0) as u32;
-    info
+    if battery.cycles > 0 {
+        crate::print!(", charged {} times", battery.cycles);
+    }
+    println!();
 }
 
 /// Shows everything to someone at the prompt.
@@ -514,6 +478,7 @@ pub fn print_state() {
         let doing = match (is(PowerInfo::CHARGING), is(PowerInfo::DISCHARGING)) {
             (_, true) => "in use",
             (true, _) => "charging",
+            _ if is(PowerInfo::PLUGGED_IN) => "plugged in",
             _ => "not in use",
         };
         crate::print!("battery: {}%, {doing}", info.percent);
@@ -521,8 +486,14 @@ pub fn print_state() {
             (0, 0) => println!(),
             (hours, minutes) => println!(", {hours}:{minutes:02} hours left"),
         }
+        for (number, battery) in (0..).map_while(battery::get).enumerate() {
+            print_battery(number + 1, &battery);
+        }
     } else {
         println!("battery: none");
+    }
+    if is(PowerInfo::SAVING) {
+        println!("the device saves power");
     }
     if is(PowerInfo::HAS_LID) {
         let state = if is(PowerInfo::LID_CLOSED) {
@@ -538,35 +509,7 @@ pub fn self_test() {
     controller::self_test();
     resources::self_test();
     aml::self_test();
-
-    let battery = Battery {
-        is_discharging: true,
-        full: 50_000,
-        left: 20_000,
-        rate: 10_000,
-        ..Battery::default()
-    };
-    let expected = PowerInfo {
-        state: PowerInfo::HAS_BATTERY | PowerInfo::DISCHARGING,
-        percent: 40,
-        minutes: 120,
-        reserved: 0,
-    };
-    assert_eq!(combine([battery].into_iter()), expected);
-    let charging = Battery {
-        is_charging: true,
-        is_discharging: false,
-        // Some count more than what fits.
-        left: 60_000,
-        ..battery
-    };
-    let info = combine([charging, charging].into_iter());
-    assert_eq!((info.percent, info.minutes), (100, 0));
-    assert_eq!(combine([].into_iter()), PowerInfo::default());
-    let broken = Battery {
-        rate: 0,
-        full: 0,
-        ..battery
-    };
-    assert_eq!(combine([broken].into_iter()).percent, 0);
+    battery::self_test();
+    history::self_test();
+    saver::self_test();
 }

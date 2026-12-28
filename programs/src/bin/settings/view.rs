@@ -3,14 +3,14 @@
 
 use super::asking::Asking;
 use super::programs::SWITCHES;
-use super::{accounts, clock, device, keyboard, pages, programs};
+use super::{accounts, battery, clock, device, keyboard, pages, programs};
 use alloc::string::String;
 use alloc::vec::Vec;
 use uno::abi::{PowerInfo, WifiInfo};
 use uno::drawing::{Area, Canvas};
 use uno::icons::Icon;
 use uno::motion::Spring;
-use uno::system::ChosenLayouts;
+use uno::system::{BatteryInfo, ChosenLayouts, PowerSample, PowerSaver};
 use uno::text::Style;
 use uno::widgets::{Hover, NavItem, Scroll, Ui};
 
@@ -18,6 +18,7 @@ use uno::widgets::{Hover, NavItem, Scroll, Ui};
 pub enum Page {
     Network,
     Sound,
+    Battery,
     Keyboard,
     Clock,
     Accounts,
@@ -26,9 +27,10 @@ pub enum Page {
     Tasks,
 }
 
-pub const PAGES: [(&str, Page, Icon); 8] = [
+pub const PAGES: [(&str, Page, Icon); 9] = [
     ("Network", Page::Network, Icon::WIFI),
     ("Sound", Page::Sound, Icon::VOLUME_UP),
+    ("Battery", Page::Battery, Icon::BATTERY),
     ("Keyboard", Page::Keyboard, Icon::KEYBOARD),
     ("Clock", Page::Clock, Icon::SCHEDULE),
     ("Accounts", Page::Accounts, Icon::PERSON),
@@ -75,8 +77,18 @@ pub struct Task {
     pub is_running: bool,
 }
 
+/// A program that keeps the processors busy.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Eater {
+    pub name: String,
+    /// How long it has used a processor.
+    pub seconds: u64,
+    /// The part of what all of them have used.
+    pub percent: u8,
+}
+
 /// What the window shows. Only the part for the page that is open is filled in.
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Model {
     /// The address of this device, or why there is none.
     pub address: Option<Result<[u8; 4], String>>,
@@ -98,11 +110,45 @@ pub struct Model {
     /// How long the device has been running, in minutes.
     pub running: u64,
     pub power: (u32, u32, u32),
+    pub batteries: Vec<BatteryInfo>,
+    /// How full the batteries were in the last day.
+    pub history: Vec<PowerSample>,
+    pub saver: PowerSaver,
+    pub eaters: Vec<Eater>,
     pub tasks: Vec<Task>,
     /// Root is the first one.
     pub accounts: Vec<Person>,
     pub programs: Vec<Allowed>,
     pub device_name: String,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            address: None,
+            wifi: None,
+            networks: Vec::new(),
+            volume: None,
+            memory: (0, 0),
+            files: None,
+            screen: (0, 0),
+            layouts: Vec::new(),
+            layout: 0,
+            chosen_layouts: ChosenLayouts::default(),
+            clock: None,
+            shift: 0,
+            running: 0,
+            power: (0, 0, 0),
+            batteries: Vec::new(),
+            history: Vec::new(),
+            saver: PowerSaver::DEFAULT,
+            eaters: Vec::new(),
+            tasks: Vec::new(),
+            accounts: Vec::new(),
+            programs: Vec::new(),
+            device_name: String::new(),
+        }
+    }
 }
 
 impl Model {
@@ -130,6 +176,9 @@ pub enum Target {
     Network(usize),
     Slider,
     Mute,
+    Saver,
+    /// One of the choices for when saving power starts by itself.
+    SaverBelow(usize),
     /// The first or the second keyboard layout, which the list then changes.
     Slot(bool),
     /// A row in the list of layouts.
@@ -163,6 +212,8 @@ pub struct View {
     pub slider: Spring,
     /// How far on the switch for no sound is, from 0 to 256.
     pub mute: Spring,
+    /// The same for saving power.
+    pub saver: Spring,
     /// The last change of the clock or the keyboard could not be kept.
     pub is_unsaved: bool,
     /// The list on the page for the keyboard changes the second layout.
@@ -190,6 +241,7 @@ impl View {
             pill: Spring::new(0, 60, 360),
             slider: Spring::new(0, 90, 500),
             mute: Spring::new(0, 75, 420),
+            saver: Spring::new(0, 75, 420),
             is_unsaved: false,
             is_second: false,
             tried: String::new(),
@@ -235,6 +287,16 @@ impl View {
         }
     }
 
+    /// Moves the switch for saving power to what is chosen.
+    pub fn follow_saver(&mut self, is_at_once: bool) {
+        let value = if self.model.saver.is_on { 256 } else { 0 };
+        if is_at_once {
+            self.saver.jump_to(value);
+        } else {
+            self.saver.go_to(value);
+        }
+    }
+
     /// The program that is open on its page.
     pub fn program(&self) -> Option<&Allowed> {
         let path = self.open_program.as_ref()?;
@@ -259,6 +321,7 @@ impl View {
         let mut moves = self.pill.step(milliseconds);
         moves |= self.slider.step(milliseconds);
         moves |= self.mute.step(milliseconds);
+        moves |= self.saver.step(milliseconds);
         for switch in &mut self.switches {
             moves |= switch.step(milliseconds);
         }
@@ -291,6 +354,9 @@ impl View {
     /// The part of the page that a list scrolls in, and how many rows fit.
     pub fn list(&self, window: Area) -> (Area, Scroll) {
         let body = Self::body(window);
+        if self.page == Page::Battery {
+            return (body, battery::scroll(self, body));
+        }
         let (top, row, total) = match self.page {
             Page::Network => (
                 pages::NETWORK_LIST,
@@ -351,6 +417,7 @@ impl View {
             Page::Sound => pages::mute_area(window)
                 .contains(x, y)
                 .then_some(Target::Mute),
+            Page::Battery => battery::target(self, window, x, y),
             Page::Keyboard => {
                 for is_second in [false, true] {
                     if keyboard::slot_area(window, is_second).contains(x, y) {
@@ -396,6 +463,7 @@ impl View {
         match self.page {
             Page::Network => pages::network(canvas, ui, self),
             Page::Sound => pages::sound(canvas, ui, self),
+            Page::Battery => battery::draw(canvas, ui, self),
             Page::Keyboard => keyboard::draw(canvas, ui, self),
             Page::Clock => clock::draw(canvas, ui, self),
             Page::Accounts => accounts::draw(canvas, ui, self),

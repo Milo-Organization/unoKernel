@@ -7,6 +7,7 @@
 //! height still ends in half circles.
 
 use super::{Area, Canvas};
+use crate::rows::{self, Rounding};
 
 /// How round each corner of an area is, as a radius in pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,30 +160,9 @@ fn blend(pixel: u32, color: u32, alpha: u32) -> u32 {
     (red_blue >> 8 & 0x00FF_00FF) | (green >> 8 & 0x0000_FF00)
 }
 
-/// Mixes a color into a whole row, two pixels at a time.
+/// Mixes a color into a whole row.
 fn blend_row(row: &mut [u32], color: u32, alpha: u32) {
-    if alpha >= 256 {
-        row.fill(color);
-        return;
-    }
-    const PAIR: u64 = 0x00FF_00FF_00FF_00FF;
-    let both = u64::from(color) | u64::from(color) << 32;
-    let alpha_wide = u64::from(alpha);
-    let rest = 256 - alpha_wide;
-    let added_red_blue = (both & PAIR) * alpha_wide + 0x0080_0080_0080_0080;
-    let added_green = (both >> 8 & PAIR) * alpha_wide + 0x0080_0080_0080_0080;
-    let (pairs, last) = row.as_chunks_mut::<2>();
-    for pair in pairs {
-        let pixels = u64::from(pair[0]) | u64::from(pair[1]) << 32;
-        let red_blue = (pixels & PAIR) * rest + added_red_blue;
-        let green = (pixels >> 8 & PAIR) * rest + added_green;
-        let mixed = (red_blue >> 8 & PAIR) | (green & !PAIR);
-        let mixed = mixed & 0x00FF_FFFF_00FF_FFFF;
-        *pair = [mixed as u32, (mixed >> 32) as u32];
-    }
-    for pixel in last {
-        *pixel = blend(*pixel, color, alpha);
-    }
+    rows::mix_color(row, color, alpha, Rounding::Nearest);
 }
 
 /// The part of `from..to` that is also in `visible`, as columns of a row slice.
@@ -339,9 +319,8 @@ impl Canvas<'_> {
             if alpha == 256 {
                 row[solid.clone()].copy_from_slice(&source[solid]);
             } else {
-                for i in solid {
-                    row[i] = blend(row[i], source[i], alpha);
-                }
+                let source = &source[solid.clone()];
+                rows::mix_row(&mut row[solid], source, alpha, Rounding::Nearest);
             }
             for columns in [
                 part(shown, edges.0.first, start),

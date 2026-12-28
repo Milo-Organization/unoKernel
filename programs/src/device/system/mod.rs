@@ -2,7 +2,10 @@
 
 pub mod wifi;
 
-pub use crate::abi::{InstallPlace, PowerInfo, TaskInfo, WifiInfo};
+pub use crate::abi::{
+    BatteryInfo, InstallPlace, POWER_SAMPLES, PowerInfo, PowerSample, PowerSaver, TaskInfo,
+    WifiInfo,
+};
 use crate::{Error, abi, call, call_with_text};
 
 /// Turns the device off. Only returns if that does not work. Everything that is
@@ -26,6 +29,40 @@ pub fn power() -> PowerInfo {
     // SAFETY: the kernel fills this in. If it cannot, there is no battery.
     let _ = unsafe { call(abi::POWER, [&raw mut info as u64, 0, 0, 0]) };
     info
+}
+
+/// The batteries of the device, one by one.
+pub fn batteries() -> impl Iterator<Item = BatteryInfo> {
+    (0..).map_while(|place| {
+        let mut info = BatteryInfo::EMPTY;
+        // SAFETY: the kernel only writes to the description, which stays there.
+        unsafe { call(abi::BATTERY, [place, &raw mut info as u64, 0, 0]) }.ok()?;
+        Some(info)
+    })
+}
+
+/// How full the batteries were in the last day, or since the device started, with the
+/// oldest first. There are `PowerSample::MINUTES` between two of them.
+pub fn power_history(samples: &mut [PowerSample; POWER_SAMPLES]) -> &[PowerSample] {
+    let place = [samples.as_mut_ptr() as u64, samples.len() as u64, 0, 0];
+    // SAFETY: the kernel only writes to the samples, and any bytes make some.
+    let count = unsafe { call(abi::POWER_HISTORY, place) }.unwrap_or(0);
+    &samples[..samples.len().min(count as usize)]
+}
+
+/// When the device saves power. `power` tells whether it does that now.
+pub fn power_saver() -> PowerSaver {
+    // SAFETY: this takes no addresses.
+    let code = unsafe { call(abi::POWER_SAVER, [0; 4]) };
+    let saver = code.ok().and_then(PowerSaver::from_code);
+    saver.unwrap_or(PowerSaver::DEFAULT)
+}
+
+/// Changes that, also after a restart. If it cannot be saved, it still counts until
+/// then.
+pub fn set_power_saver(saver: PowerSaver) -> Result<(), Error> {
+    // SAFETY: this takes no addresses.
+    unsafe { call(abi::POWER_SAVER, [1, saver.to_code(), 0, 0]) }.map(|_| ())
 }
 
 /// The minutes between the clock of the device and `uno::time`.

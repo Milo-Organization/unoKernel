@@ -150,6 +150,8 @@ fn icon_of(entry: &Entry) -> Icon {
         Icon::MUSIC_NOTE
     } else if is(&["toml", "json", "ini", "cfg", "conf"]) {
         Icon::SETTINGS
+    } else if is(&["apk"]) {
+        Icon::APPS
     } else if is(&["elf", "efi"]) {
         Icon::TERMINAL
     } else {

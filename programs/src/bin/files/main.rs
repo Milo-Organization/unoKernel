@@ -459,7 +459,11 @@ impl Browser {
         }
         let mut start = [0; 4];
         let is_program = files::read(&path, 0, &mut start) == Ok(4) && &start == b"\x7FELF";
-        if !is_program {
+        let is_app = path.to_ascii_lowercase().ends_with(".apk");
+        if is_app {
+            // That offers to install it.
+            self.start_program("android", &format!("manage {path}"));
+        } else if !is_program {
             self.start_program("edit", &path);
         } else if path.starts_with(PROGRAMS) {
             self.run(&path);

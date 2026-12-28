@@ -18,7 +18,9 @@ mod network;
 mod programs;
 mod users;
 pub use calls::*;
-pub use device::{InstallPlace, MOST_CLOCK_SHIFT, PowerInfo};
+pub use device::{
+    BatteryInfo, InstallPlace, MOST_CLOCK_SHIFT, POWER_SAMPLES, PowerInfo, PowerSample, PowerSaver,
+};
 pub use error::Error;
 pub use files::{BLOCK_SIZE, END, FileInfo, MAX_NAME, MAX_PATH, Transfer};
 pub use input::{KeyEvent, Mouse, Picture};

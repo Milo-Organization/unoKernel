@@ -17,5 +17,7 @@ panic = "abort"
 strip = true
 
 [profile.release]
+lto = true # programs get smaller and faster, but take longer to build
+codegen-units = 1
 panic = "abort"
 strip = true

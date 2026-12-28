@@ -17,9 +17,14 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static IS_RESTING: AtomicBool = AtomicBool::new(false);
 /// When it began, in milliseconds.
 static START: AtomicU64 = AtomicU64::new(0);
+/// The battery had more than `EMPTY_IN_USE` since the start. An old one can always say
+/// that it is empty, and the device still has to work with it.
+static HAD_ENOUGH: AtomicBool = AtomicBool::new(false);
 
 /// Below this, in percent, it is better to turn the device off.
 const EMPTY: u32 = 4;
+/// The same while someone uses it. They get warnings before that.
+const EMPTY_IN_USE: u32 = 2;
 /// Whoever started this may still hold the key down.
 const DEAF: u64 = 1_000;
 
@@ -72,14 +77,18 @@ pub fn follow(old: &PowerInfo, new: &PowerInfo) {
             end();
         }
     }
-    if is_resting() && is_almost_empty(new) {
+    if new.is(PowerInfo::HAS_BATTERY) && new.percent > EMPTY_IN_USE {
+        HAD_ENOUGH.store(true, Ordering::Relaxed);
+    }
+    let is_used_up = is_empty(new, EMPTY_IN_USE) && HAD_ENOUGH.load(Ordering::Relaxed);
+    if (is_resting() && is_empty(new, EMPTY)) || is_used_up {
         println!("power: the battery is almost empty");
         firmware::power_off();
     }
 }
 
-fn is_almost_empty(info: &PowerInfo) -> bool {
-    info.state & PowerInfo::DISCHARGING != 0 && info.percent <= EMPTY
+fn is_empty(info: &PowerInfo, limit: u32) -> bool {
+    info.is(PowerInfo::DISCHARGING) && info.percent <= limit
 }
 
 pub fn self_test() {
@@ -88,10 +97,10 @@ pub fn self_test() {
         percent,
         ..PowerInfo::default()
     };
-    assert!(is_almost_empty(&info(PowerInfo::DISCHARGING, 4)));
-    assert!(!is_almost_empty(&info(PowerInfo::DISCHARGING, 5)));
-    assert!(!is_almost_empty(&info(PowerInfo::CHARGING, 1)));
-    assert!(!is_almost_empty(&PowerInfo::default()));
+    assert!(is_empty(&info(PowerInfo::DISCHARGING, 4), EMPTY));
+    assert!(!is_empty(&info(PowerInfo::DISCHARGING, 5), EMPTY));
+    assert!(!is_empty(&info(PowerInfo::CHARGING, 1), EMPTY));
+    assert!(!is_empty(&PowerInfo::default(), EMPTY));
 
     // The tasks of the kernel go on, and the screen comes back.
     start();
